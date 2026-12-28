@@ -1,7 +1,7 @@
 //! What a worker process has of its own: its threads, and which responses wait
 //! for them.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -74,6 +74,26 @@ struct Worker {
 
 thread_local! {
     static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
+    /// What all encoders of this worker take, about. nginx's thread only.
+    static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A part of `compress_memory`, until it is dropped.
+pub struct Share(usize);
+
+impl Share {
+    /// None: there is not as much left of `limit`.
+    pub fn of(limit: usize, size: usize) -> Option<Self> {
+        let held = HELD.get().checked_add(size).filter(|&held| held <= limit)?;
+        HELD.set(held);
+        Some(Self(size))
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        HELD.set(HELD.get() - self.0);
+    }
 }
 
 fn with<T>(f: impl FnOnce(&mut Worker) -> T) -> Option<T> {
@@ -153,17 +173,23 @@ unsafe extern "C" fn on_done(ev: *mut ngx_event_t) {
     unsafe {
         Bell::quiet(ev);
         let collected = guard::guard(|| {
-            with(|w| {
+            let done = with(|w| {
+                let mut done = Vec::new();
                 for (id, packed) in w.pool.done() {
                     // Else the client has left.
                     let Some((ctx, cost)) = w.away.remove(&id) else {
                         continue;
                     };
                     w.backlog -= cost;
-                    super::take_back(ctx, packed);
-                    w.back.push(ctx);
+                    done.push((ctx, packed));
                 }
-            })
+                done
+            });
+            // That changes our state, too, if one has failed.
+            for (ctx, packed) in done.unwrap_or_default() {
+                super::take_back(ctx, packed);
+                with(|w| w.back.push(ctx));
+            }
         });
         if let Err(said) = collected {
             ngx_log_error!(NGX_LOG_ALERT, (*ev).log, "recode: compress done: {said}");

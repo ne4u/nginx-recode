@@ -21,7 +21,7 @@ const OTHER: usize = 8;
 /// Seconds after which a pin was left by a worker that died.
 const PIN: u32 = 60;
 
-const MAGIC: u64 = u64::from_le_bytes(*b"recode 1");
+const MAGIC: u64 = u64::from_le_bytes(*b"recode 2");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -37,6 +37,8 @@ struct Head {
     free_count: u32,
     newest: u32,
     oldest: u32,
+    /// How many entries there have been since then.
+    made: u64,
 }
 
 #[repr(C)]
@@ -54,6 +56,8 @@ struct Entry {
     pinned_at: u32,
     /// Seconds, or 0 for never.
     expires: u32,
+    /// No other one gets it, not even for the same image in the same place.
+    number: u64,
 }
 
 const _: () = assert!(size_of::<Entry>() <= FIRST && size_of::<Head>().is_multiple_of(8));
@@ -127,7 +131,7 @@ impl<L: Lock> Cache<L> {
     }
 
     pub fn get(&self, key: &Key, now: u32) -> Option<Found> {
-        let (at, len, generation) = self.change(|head| {
+        let (at, len, generation, number) = self.change(|head| {
             let (at, mut entry) = self.find(key)?;
             if entry.expires != 0 && now >= entry.expires {
                 if self.is_free(&entry, now) {
@@ -142,16 +146,19 @@ impl<L: Lock> Cache<L> {
                 entry.pinned_at = now;
             }
             self.set_entry(at, &entry);
-            Some((at, entry.len as usize, head.generation))
+            Some((at, entry.len as usize, head.generation, entry.number))
         })?;
         if len == 0 {
             return Some(Found::Original);
         }
         let image = self.copy_out(at, len);
         let same = self.change(|head| {
-            let same = head.generation == generation;
-            if same {
-                let mut entry = self.entry(at);
+            // After PIN seconds, others may have dropped it, and made it anew.
+            let found = self
+                .find(key)
+                .filter(|&(place, entry)| place == at && entry.number == number);
+            let same = head.generation == generation && found.is_some();
+            if let Some((_, mut entry)) = found.filter(|_| same) {
                 entry.pins = entry.pins.saturating_sub(1);
                 self.set_entry(at, &entry);
             }
@@ -186,6 +193,7 @@ impl<L: Lock> Cache<L> {
                 return;
             }
             let bucket = self.bucket(key);
+            head.made += 1;
             let mut entry = Entry {
                 next: self.next(at),
                 chain: self.read(bucket),
@@ -196,6 +204,7 @@ impl<L: Lock> Cache<L> {
                 pins: 0,
                 pinned_at: 0,
                 expires,
+                number: head.made,
             };
             self.link(head, at, &mut entry);
             self.set_entry(at, &entry);
@@ -240,6 +249,7 @@ impl<L: Lock> Cache<L> {
             free_count: self.blocks,
             newest: NONE,
             oldest: NONE,
+            made: 0,
         });
     }
 
@@ -610,6 +620,75 @@ mod tests {
             c.put(&key(n), Some(&image(n, 9000)), 0, 2 + PIN);
         }
         assert!(c.find(&key(1)).is_none());
+        check(&c);
+    }
+
+    struct Late<'a>(Spin<'a>, Cell<u32>, &'a dyn Fn());
+    impl Lock for Late<'_> {
+        fn lock(&self) {
+            self.1.set(self.1.get() + 1);
+            // The first is of `new`, the next to find the image.
+            if self.1.get() == 3 {
+                (self.2)();
+            }
+            self.0.lock();
+        }
+        fn unlock(&self) {
+            self.0.unlock();
+        }
+    }
+
+    /// Someone stops for minutes while it copies an image, and others go on.
+    #[test]
+    fn a_late_reader() {
+        let m = Memory::new(17 * 4100);
+        let c = m.cache();
+        for n in 0..3 {
+            c.put(&key(n), Some(&image(n, 9000)), 0, 1);
+        }
+        let others = || {
+            for n in 40..80 {
+                c.put(&key(n), Some(&image(n, 5000 + 1000 * (n as usize % 6))), 0, 2 + PIN);
+            }
+        };
+        let lock = Late(Spin(&m.2), Cell::new(0), &others);
+        let late = unsafe { Cache::new(m.0.as_ptr().cast_mut().cast(), m.1, lock) }.unwrap();
+        assert_eq!(late.get(&key(0), 1), None);
+        check(&c);
+        for n in 40..80 {
+            let found = c.get(&key(n), 2 + PIN);
+            assert!(
+                found.is_none() || found == Some(Found::Webp(image(n, 5000 + 1000 * (n as usize % 6)))),
+                "{n}"
+            );
+        }
+    }
+
+    /// The same, but the image is there again, in the same place.
+    #[test]
+    fn a_late_reader_of_the_same_image() {
+        let m = Memory::new(17 * 4100);
+        let c = m.cache();
+        c.put(&key(0), Some(&image(0, 9000)), 0, 1);
+        let at = c.find(&key(0)).unwrap().0;
+        let pins = |n| {
+            c.change(|_| {
+                let mut entry = c.entry(at);
+                entry.pins = n;
+                c.set_entry(at, &entry);
+            });
+        };
+        let others = || {
+            c.change(|head| c.remove(head, at));
+            c.put(&key(0), Some(&image(0, 9000)), 0, 2 + PIN);
+            assert_eq!(c.find(&key(0)).unwrap().0, at);
+            pins(1);
+        };
+        let lock = Late(Spin(&m.2), Cell::new(0), &others);
+        let late = unsafe { Cache::new(m.0.as_ptr().cast_mut().cast(), m.1, lock) }.unwrap();
+        assert_eq!(late.get(&key(0), 1), None);
+        assert_eq!(c.entry(at).pins, 1, "that pin is not ours");
+        pins(0);
         check(&c);
     }
 

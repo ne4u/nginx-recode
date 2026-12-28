@@ -26,7 +26,7 @@ mod filter {
 
     use super::encoder::{Algorithm, Encoder, Settings, Then, ZSTD_WINDOW};
     use super::files;
-    use super::worker::{self, Packed, Piece};
+    use super::worker::{self, Packed, Piece, Share};
     use crate::accept::{self, Encodings};
     use crate::chain::{Next, guarded};
     use crate::conf::*;
@@ -58,6 +58,8 @@ mod filter {
     #[repr(C)]
     struct MainConf {
         threads: ngx_int_t,
+        /// How much a worker may take for encoders.
+        memory: usize,
         /// Whether any location compresses.
         used: bool,
         /// Whether any location has precompressed files.
@@ -181,7 +183,7 @@ mod filter {
     struct Commands {
         zstd: [ngx_command_t; 7],
         brotli: [ngx_command_t; 7],
-        rest: [ngx_command_t; 2],
+        rest: [ngx_command_t; 3],
     }
 
     #[rustfmt::skip]
@@ -192,6 +194,7 @@ mod filter {
                           c"brotli_buffers" c"brotli_types" c"brotli_static"),
         rest: [
             command(c"compress_threads", GLOBAL, ngx_conf_set_num_slot, MAIN, offset_of!(MainConf, threads)),
+            command(c"compress_memory", GLOBAL, ngx_conf_set_size_slot, MAIN, offset_of!(MainConf, memory)),
             ngx_command_t::empty(),
         ],
     };
@@ -243,6 +246,7 @@ mod filter {
             let conf = ngx_pcalloc((*cf).pool, size_of::<MainConf>()).cast::<MainConf>();
             if let Some(conf) = conf.as_mut() {
                 conf.threads = UNSET;
+                conf.memory = usize::MAX;
             }
             conf.cast()
         }
@@ -251,6 +255,7 @@ mod filter {
     unsafe extern "C" fn init_main(cf: *mut ngx_conf_t, conf: *mut c_void) -> *mut c_char {
         let conf = unsafe { &mut *conf.cast::<MainConf>() };
         set_default(&mut conf.threads, UNSET, 2);
+        set_default(&mut conf.memory, usize::MAX, 128 << 20);
         if !in_range(cf, "compress_threads", conf.threads, 0, 64) {
             return conf_error();
         }
@@ -498,6 +503,12 @@ mod filter {
         dirty: bool,
         /// How much of it is only collected, in `first` or by the encoder.
         held: usize,
+        /// How many of the next buffers are for the encoder that is here.
+        near: usize,
+        /// How much the encoder has compressed since the last flush.
+        put_off: usize,
+        /// Of the memory for encoders. None: this one is small.
+        share: Option<Share>,
         /// No threads for this one.
         here: bool,
 
@@ -554,6 +565,10 @@ mod filter {
                 stop(&raw mut **ctx);
             }
         }
+    }
+
+    unsafe fn memory_limit(r: *mut ngx_http_request_t) -> usize {
+        unsafe { (*(*(*r).main_conf.add(ctx_index())).cast::<MainConf>()).memory }
     }
 
     pub unsafe fn loc_conf<'a>(r: *mut ngx_http_request_t) -> &'a mut LocConf {
@@ -637,11 +652,11 @@ mod filter {
                 _ if zstd >= brotli => (Algorithm::Zstd, &conf.zstd),
                 _ => (Algorithm::Brotli, &conf.brotli),
             };
-            Some(Settings {
+            Some(Settings::new(
                 algorithm,
-                level: half.level as i32,
-                window: half.window.trailing_zeros(),
-            })
+                half.level as i32,
+                half.window.trailing_zeros(),
+            ))
         }
     }
 
@@ -661,6 +676,9 @@ mod filter {
                 amid: false,
                 dirty: false,
                 held: 0,
+                near: 0,
+                put_off: 0,
+                share: None,
                 here: !worker::is_there(),
                 packed: Vec::new(),
                 packed_at: 0,
@@ -791,6 +809,7 @@ mod filter {
             let _ = guard::guard(|| worker::forget(ctx));
             (*ctx).state = State::Failed;
             (*ctx).encoder = None;
+            (*ctx).share = None;
         }
     }
 
@@ -854,7 +873,7 @@ mod filter {
                     continue;
                 }
                 let Some(link) = ctx.input.as_mut() else { return Ok(()) };
-                if !ctx.amid && hand_over(ctx)? {
+                if !ctx.amid && ctx.near == 0 && hand_over(ctx)? {
                     continue;
                 }
 
@@ -886,7 +905,7 @@ mod filter {
                 take(ctx, b, data.len() - rest.len());
                 ctx.amid = !all;
                 if all {
-                    ctx.held -= ctx.settings.work(ctx.held, 0, then);
+                    worked(ctx, then);
                     pop(ctx);
                 }
                 filled(ctx, n)?;
@@ -924,11 +943,21 @@ mod filter {
         }
     }
 
+    /// The encoder has got all that was held, and `then`. Returns how much of it
+    /// that made it compress.
+    fn worked(ctx: &mut Ctx, then: Then) -> usize {
+        let work = ctx.settings.work(ctx.held, 0, then);
+        ctx.held -= work;
+        ctx.put_off = if then == Then::GoOn { ctx.put_off + work } else { 0 };
+        work
+    }
+
     /// The first buffer of the input is done with.
     unsafe fn pop(ctx: &mut Ctx) {
         unsafe {
             let link = ctx.input;
             ctx.input = (*link).next;
+            ctx.near = ctx.near.saturating_sub(1);
             free_link(ctx, link);
         }
     }
@@ -945,7 +974,7 @@ mod filter {
     /// long. False: the input is for the encoder that is here.
     unsafe fn hand_over(ctx: &mut Ctx) -> Result<bool, &'static str> {
         unsafe {
-            let (mut len, mut then) = (0, Then::GoOn);
+            let (mut len, mut then, mut links) = (0, Then::GoOn, 0);
             let mut at = ctx.input;
             while then == Then::GoOn
                 && let Some(link) = at.as_ref()
@@ -953,6 +982,7 @@ mod filter {
                 len += in_memory(&*link.buf).len();
                 then = then_of(&*link.buf);
                 at = link.next;
+                links += 1;
             }
 
             let settings = ctx.settings;
@@ -975,7 +1005,21 @@ mod filter {
                 }
             }
 
-            let mut long = !ctx.here && settings.cost(settings.work(ctx.held, len, then)) > LONG;
+            if ctx.encoder.is_none() && then == Then::End {
+                // Also for the encoder, which may get this in more than one piece.
+                ctx.len = Some((ctx.held + len) as u64);
+            }
+            if ctx.encoder.is_none() && ctx.share.is_none() {
+                // This is the last moment: its level and window are final.
+                ctx.share = Share::of(memory_limit(ctx.r), settings.memory(ctx.len));
+                if ctx.share.is_none() {
+                    debug(ctx, "no memory for more");
+                    ctx.settings = settings.small();
+                }
+            }
+            let settings = ctx.settings;
+            let work = settings.work(ctx.held, len, then);
+            let mut long = !ctx.here && settings.cost_of_next(work, ctx.put_off) > LONG;
             if long && ctx.encoder.is_none() && worker::is_busy() {
                 debug(ctx, "threads are busy");
                 ctx.settings = settings.cheap();
@@ -983,21 +1027,20 @@ mod filter {
                 long = false;
             }
             if !long && ctx.first.is_empty() {
+                // All of them, or this would look at each again for each.
+                ctx.near = links;
                 return Ok(false);
             }
 
             let mut input = core::mem::take(&mut ctx.first);
             input.reserve(len.min(PIECE.saturating_sub(input.len())));
             then = collect(ctx, &mut input, PIECE);
-            if then == Then::End && ctx.encoder.is_none() {
-                ctx.len = Some(input.len() as u64);
-            }
             #[cfg(feature = "test-hooks")]
             let panic = crate::hooks::asked(ctx.r, "compress-thread");
             #[cfg(not(feature = "test-hooks"))]
             let panic = false;
-            let work = ctx.settings.work(ctx.held, 0, then);
-            ctx.held -= work;
+            let put_off = ctx.put_off;
+            let work = worked(ctx, then);
             let mut piece = Piece {
                 encoder: ctx.encoder.take(),
                 settings: ctx.settings,
@@ -1008,7 +1051,7 @@ mod filter {
             };
             ctx.then = then;
             if long {
-                match worker::submit(ctx, piece, ctx.settings.cost(work)) {
+                match worker::submit(ctx, piece, ctx.settings.cost_of_next(work, put_off)) {
                     Ok(()) => {
                         ctx.state = State::Away;
                         debug(ctx, "to a thread");
@@ -1191,6 +1234,7 @@ mod filter {
             if then == Then::End {
                 ctx.state = State::Done;
                 ctx.encoder = None;
+                ctx.share = None;
                 ctx.packed = Vec::new();
             }
             if ctx.input.is_null() {

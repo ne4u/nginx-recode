@@ -168,6 +168,35 @@ def test_large_ones_through_small_buffers(site):
             assert p.alike(load(x.get("/i")), im)
 
 
+def test_slices(site):
+    """The slice module says 200 with the whole length, and gets all but the first slice with subrequests"""
+    s = site(server="""
+        location /whole/ { alias __ROOT__/www/files/; }
+        location /sliced/ { slice 64k; proxy_set_header Range $slice_range; proxy_http_version 1.1;
+                            proxy_pass http://127.0.0.1:__PORT__/whole/; webp on; webp_min_length 100; }""")
+    (s.s.root / "www/files").mkdir(parents=True)
+    for name, im in ("small", picture(300, 200)), ("large", picture(1600, 1200)):
+        data = save(photo(im))
+        assert (len(data) < 64 << 10) == (name == "small")
+        (s.s.root / f"www/files/{name}.jpg").write_bytes(data)
+        for _ in range(2):
+            assert is_original(s.get(f"/sliced/{name}.jpg"), data), name
+
+
+@pytest.mark.parametrize("where", ["add_before_body", "add_after_body"])
+def test_nothing_comes_before_the_header(site, where):
+    """Other modules may put subrequests into an image, too. Those must not reach a client that waits for a header."""
+    s = site(server=f"""location /both/ {{ alias __ROOT__/www/files/; webp on; webp_min_length 100;
+                        {where} /text; addition_types image/jpeg; }}
+                        location = /text {{ return 200 "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged"; }}""")
+    (s.s.root / "www/files").mkdir(parents=True)
+    (s.s.root / "www/files/i.jpg").write_bytes(save(photo(picture(300, 200))))
+    c = Client(s.port)
+    c.sock.sendall(f"GET /both/i.jpg HTTP/1.1\r\nHost: a\r\nAccept: {WEBP}\r\n\r\n".encode())
+    assert c.sock.recv(1000) == b""
+    assert any("ahead of the header" in line for line in s.s.errors("alert"))
+
+
 def test_vary_is_not_doubled(site):
     s = site()
     data = save(photo(picture()))
@@ -217,7 +246,8 @@ def test_limits(site):
     for how in ("length", "chunked", "close"):
         s.page("/i", data, how=how)
         assert is_original(s.get("/i"), data)
-    s = site(http="webp_memory 100k;")
+    # with two, a request may get into the log before the one that came before it
+    s = site(http="webp_memory 100k;", workers=1)
     small = save(photo(picture(200, 150)), quality=90)
     assert len(small) < 50_000
     s.page("/s", small)

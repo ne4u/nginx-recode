@@ -31,10 +31,27 @@ pub struct Settings {
     pub window: u32,
 }
 
+/// What brotli is told of the length, at most. From 1 MB on, levels 4 to 9 would
+/// take tables of 4 MB and more, for a result that is 1% smaller.
+const BROTLI_HINT: u64 = (1 << 20) - 1;
+
 /// The largest window that a browser takes for zstd, RFC 9659.
 pub const ZSTD_WINDOW: u32 = 23;
 
 impl Settings {
+    pub fn new(algorithm: Algorithm, level: i32, window: u32) -> Self {
+        let level = match (algorithm, level) {
+            // To zstd, that is its default. Here, a lower level has to be less work.
+            (Algorithm::Zstd, 0) => 3,
+            _ => level,
+        };
+        Self {
+            algorithm,
+            level,
+            window,
+        }
+    }
+
     /// How much input an encoder collects before it compresses that, unless it
     /// is told to flush.
     pub fn block(&self) -> usize {
@@ -42,7 +59,7 @@ impl Settings {
             (Algorithm::Zstd, _) => self.window.min(17),
             (Algorithm::Brotli, ..=1) => 0,
             (Algorithm::Brotli, 2..=3) => 14,
-            (Algorithm::Brotli, 4..=9) => 16,
+            (Algorithm::Brotli, 4..=8) => 16,
             (Algorithm::Brotli, _) => self.window.clamp(16, 18),
         }
     }
@@ -73,6 +90,72 @@ impl Settings {
         };
         let at = usize::try_from(self.level - first).unwrap_or(0).min(table.len() - 1);
         len as u64 * table[at] / 1024
+    }
+
+    /// The same for the next `work` bytes of a response. From level 4 on, brotli
+    /// puts a part of its work off until it has up to 1 MB, or must give all that
+    /// it has got. `put_off` is how much it has compressed since then.
+    pub fn cost_of_next(&self, work: usize, put_off: usize) -> u64 {
+        let late = match self.algorithm {
+            Algorithm::Brotli if self.level >= 4 && work != 0 => self.cost(put_off) / 4,
+            _ => 0,
+        };
+        self.cost(work) + late
+    }
+
+    /// About how much memory an encoder takes for `len` bytes, or for any amount.
+    pub fn memory(&self, len: Option<u64>) -> usize {
+        match self.algorithm {
+            // SAFETY: the parameters are our own, and freed here.
+            Algorithm::Zstd => unsafe {
+                let params = zs::ZSTD_createCCtxParams();
+                if params.is_null() {
+                    return usize::MAX;
+                }
+                for (what, value) in self.zstd_parameters(len) {
+                    zs::ZSTD_CCtxParams_setParameter(params, what, value);
+                }
+                let size = zs::ZSTD_estimateCStreamSize_usingCCtxParams(params);
+                zs::ZSTD_freeCCtxParams(params);
+                if zs::ZSTD_isError(size) != 0 { usize::MAX } else { size }
+            },
+            Algorithm::Brotli => {
+                let window = window_for(self.window, 10, len) as c_int;
+                let most = len.map_or(BROTLI_HINT, |len| len.min(BROTLI_HINT));
+                // SAFETY: it only calculates.
+                let size = unsafe { br::BrotliEncoderEstimatePeakMemoryUsage(self.level, window, most as usize) };
+                // From level 10 on, that has 200 MB for what takes about as much
+                // as all the rest.
+                if self.level < 10 {
+                    size
+                } else {
+                    size.saturating_sub(200 << 20) * 2
+                }
+            }
+        }
+    }
+
+    /// The same, but with no more memory than gzip takes.
+    pub fn small(mut self) -> Self {
+        self.level = self.level.min(1);
+        self.window = self.window.min(16);
+        self
+    }
+
+    fn zstd_parameters(&self, len: Option<u64>) -> [(zs::ZSTD_cParameter, c_int); 3] {
+        let window = window_for(self.window.min(ZSTD_WINDOW), 10, len);
+        // Not the size itself, as zstd fails if that is wrong. Without any, its
+        // tables are for a window of 8 MB: 86 MB of them at level 19.
+        let hint = len.unwrap_or(1 << window);
+        [
+            (zs::ZSTD_cParameter::ZSTD_c_compressionLevel, self.level),
+            (zs::ZSTD_cParameter::ZSTD_c_windowLog, window as c_int),
+            // ZSTD_c_srcSizeHint
+            (
+                zs::ZSTD_cParameter::ZSTD_c_experimentalParam7,
+                c_int::try_from(hint).unwrap_or(c_int::MAX),
+            ),
+        ]
     }
 
     /// The same, but fast enough for any amount.
@@ -125,19 +208,7 @@ impl Encoder {
         let new = Self {
             inner: Inner::Zstd(ctx),
         };
-        let window = window_for(settings.window.min(ZSTD_WINDOW), 10, len);
-        // Not the size itself, as zstd fails if that is wrong. Without any, its
-        // tables are for a window of 8 MB: 86 MB of them at level 19.
-        let hint = len.unwrap_or(1 << window);
-        for (what, value) in [
-            (zs::ZSTD_cParameter::ZSTD_c_compressionLevel, settings.level),
-            (zs::ZSTD_cParameter::ZSTD_c_windowLog, window as c_int),
-            // ZSTD_c_srcSizeHint
-            (
-                zs::ZSTD_cParameter::ZSTD_c_experimentalParam7,
-                c_int::try_from(hint).unwrap_or(c_int::MAX),
-            ),
-        ] {
+        for (what, value) in settings.zstd_parameters(len) {
             // SAFETY: as above.
             let code = unsafe { zs::ZSTD_CCtx_setParameter(ctx.as_ptr(), what, value) };
             if unsafe { zs::ZSTD_isError(code) } != 0 {
@@ -164,9 +235,7 @@ impl Encoder {
             (br::BrotliEncoderParameter_BROTLI_PARAM_LGWIN, window),
             (
                 br::BrotliEncoderParameter_BROTLI_PARAM_SIZE_HINT,
-                // From 1 MB on, levels 4 to 9 would take tables of 4 MB and more,
-                // for a result that is 1% smaller.
-                len.unwrap_or(0).min((1 << 20) - 1) as u32,
+                len.unwrap_or(0).min(BROTLI_HINT) as u32,
             ),
         ] {
             // SAFETY: as above.
@@ -525,6 +594,129 @@ mod tests {
                 "{s:?}: {idle} ns for {idle_bytes}, {busy} ns for {busy_bytes}"
             );
         }
+    }
+
+    /// Nothing may be guessed as short that is long: the last piece of a response
+    /// can have the work of all that came before it.
+    #[test]
+    fn what_is_put_off() {
+        let data = text(1_000_000);
+        for (level, len) in [(4, 600_000), (5, 150_000), (6, 600_000), (6, data.len()), (9, 600_000)] {
+            let s = Settings {
+                algorithm: Algorithm::Brotli,
+                level,
+                window: 19,
+            };
+            let chunks = len.div_ceil(32 << 10);
+            let mut steps = vec![(f64::MAX, 0.); chunks];
+            // The best of some, as other tests want the processor, too.
+            for _ in 0..4 {
+                let (mut e, mut held, mut put_off) = (Encoder::new(&s, Some(len as u64)).unwrap(), 0, 0);
+                for (piece, step) in data[..len].chunks(32 << 10).zip(&mut steps) {
+                    let last = piece.as_ptr_range().end == data[..len].as_ptr_range().end;
+                    let then = if last { Then::End } else { Then::GoOn };
+                    let work = s.work(held, piece.len(), then);
+                    let start = std::time::Instant::now();
+                    e.whole_step(piece, then, &mut Vec::new()).unwrap();
+                    step.0 = start.elapsed().as_secs_f64().min(step.0);
+                    step.1 = s.cost_of_next(work, put_off) as f64;
+                    (held, put_off) = (held + piece.len() - work, put_off + work);
+                }
+            }
+            let (took, guess) = steps.iter().fold((0., 0.), |(t, g), s| (t + s.0, g + s.1));
+            for (i, step) in steps.iter().enumerate() {
+                let (took, guess) = (step.0 / took, step.1 / guess);
+                assert!(
+                    took < 4. * guess + 0.05,
+                    "{s:?} {len}, step {i} of {chunks}: {took:.3}, not {guess:.3}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn memory_is_about_right() {
+        use core::ffi::c_void;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn get(_: *mut c_void, n: usize) -> *mut c_void {
+            MOST.fetch_max(NOW.fetch_add(n, Relaxed) + n, Relaxed);
+            // SAFETY: room for the size before what brotli gets.
+            unsafe {
+                let p = libc::malloc(n + 16).cast::<usize>();
+                p.write(n);
+                p.add(2).cast()
+            }
+        }
+        extern "C" fn put(_: *mut c_void, p: *mut c_void) {
+            // SAFETY: it is from `get`.
+            unsafe {
+                if let Some(p) = NonNull::new(p.cast::<usize>()) {
+                    NOW.fetch_sub(p.sub(2).read(), Relaxed);
+                    libc::free(p.sub(2).as_ptr().cast());
+                }
+            }
+        }
+        let data = text(400_000);
+        for s in all().chain(all().filter(|s| s.level > 1).map(Settings::small).take(1)) {
+            for len in [5000, 60_000, data.len()] {
+                let mut e = Encoder::new(&s, Some(len as u64)).unwrap();
+                if let Inner::Brotli(_) = e.inner {
+                    // SAFETY: as in `brotli`, with functions that count.
+                    unsafe {
+                        let state = br::BrotliEncoderCreateInstance(Some(get), Some(put), ptr::null_mut());
+                        for (what, value) in [
+                            (br::BrotliEncoderParameter_BROTLI_PARAM_QUALITY, s.level as u32),
+                            (
+                                br::BrotliEncoderParameter_BROTLI_PARAM_LGWIN,
+                                window_for(s.window, 10, Some(len as u64)),
+                            ),
+                            (
+                                br::BrotliEncoderParameter_BROTLI_PARAM_SIZE_HINT,
+                                (len as u64).min(BROTLI_HINT) as u32,
+                            ),
+                        ] {
+                            br::BrotliEncoderSetParameter(state, what, value);
+                        }
+                        e = Encoder {
+                            inner: Inner::Brotli(NonNull::new(state).unwrap()),
+                        };
+                    }
+                }
+                // As much at once as the filter gets.
+                for piece in data[..len].chunks(32 << 10) {
+                    e.whole_step(piece, Then::GoOn, &mut Vec::new()).unwrap();
+                }
+                e.whole_step(&[], Then::End, &mut Vec::new()).unwrap();
+                let really = match e.inner {
+                    // SAFETY: it is ours.
+                    Inner::Zstd(ctx) => unsafe { zs::ZSTD_sizeof_CCtx(ctx.as_ptr()) },
+                    Inner::Brotli(_) => MOST.swap(0, Relaxed),
+                };
+                drop(e);
+                let guess = s.memory(Some(len as u64));
+                // Too much is better than not enough.
+                assert!(
+                    really < 2 * guess + (400 << 10) && guess < 4 * really + (400 << 10),
+                    "{s:?} {len}: {guess}, {really}"
+                );
+                assert!(
+                    guess <= s.memory(None) * 5 / 4,
+                    "{s:?} {len}: {guess} of {}",
+                    s.memory(None)
+                );
+            }
+            assert!(s.small().memory(None) < 700 << 10, "{s:?}: {}", s.small().memory(None));
+        }
+    }
+
+    #[test]
+    fn zero_is_the_default_of_zstd() {
+        let zero = Settings::new(Algorithm::Zstd, 0, 20);
+        assert_eq!(zero, Settings::new(Algorithm::Zstd, 3, 20));
+        assert_eq!(zero.small().level, 1);
+        assert_eq!(Settings::new(Algorithm::Brotli, 0, 19).level, 0);
     }
 
     #[test]

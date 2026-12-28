@@ -5,6 +5,7 @@ import os
 import random
 import re
 import signal
+import struct
 import subprocess
 import threading
 import time
@@ -192,8 +193,8 @@ def test_all_sizes_from_everywhere(site, encoding, n):
                 assert r.headers["Content-Encoding"] == encoding, (size, how, at)
                 assert unpack(r) == body, (size, how, at)
         assert unpack(s.get("/files/i.html")) == body, size
-    # what takes long, and only that
-    assert bool(s.said("to a thread")) == (n > 5)
+    # what takes long, and only that: with brotli 4, the end of a large one
+    assert bool(s.said("to a thread")) == (n > 5 or (encoding, n) == ("br", 4))
 
 
 @pytest.mark.parametrize("extra", ["sendfile on; tcp_nopush on;", "aio threads; sendfile on;", "output_buffers 1 1k;",
@@ -523,6 +524,32 @@ def test_other_traffic_does_not_wait(site, conf):
     assert took == [True] * 4 and len(times) > 50 and times[len(times) * 99 // 100] < 0.02
 
 
+@pytest.mark.parametrize("conf", ["zstd on; brotli off;", "zstd off; brotli_comp_level 1;"])
+def test_many_small_parts(site, conf):
+    """sub_filter cuts a page into tens of thousands of buffers. Each of them must be looked at once only."""
+    s = site(server=f"""output_buffers 2 256k; sub_filter a bb; sub_filter_once off;
+        location /parts/ {{ alias __ROOT__/www/files/; {conf} }}
+        location /as-it-is/ {{ alias __ROOT__/www/files/; zstd off; brotli off; gzip off; }}""")
+    s.file("i.html", b"axxxxxxx" * 50_000)
+    took = {}
+    for uri in "/as-it-is/i.html", "/parts/i.html":
+        start = time.monotonic()
+        r = s.get(uri)
+        took[uri] = time.monotonic() - start
+    assert unpack(r) == b"bbxxxxxxx" * 50_000
+    assert took["/parts/i.html"] < 4 * took["/as-it-is/i.html"] + 0.2, took
+
+
+@pytest.mark.parametrize("size,level", [(5000, 1), (400_000, 9)])
+def test_length_is_known_with_the_end(site, size, level):
+    """Nobody says how long it will be, but all of it comes at once: the encoder is not made for more than that"""
+    s = site(conf=f"zstd_comp_level {level}; output_buffers 1 1m; sub_filter nothing something;")
+    s.file("i.html", page(size))
+    r = s.get("/files/i.html", accept="zstd")
+    assert "Content-Length" not in r.headers and unpack(r) == page(size)
+    assert zstandard.get_frame_parameters(r.body).window_size < 2 * size
+
+
 def test_without_threads(site):
     s = site(conf="zstd_comp_level 19; brotli_comp_level 11;", http="compress_threads 0;")
     s.page("/i", page(200_000), how="chunked")
@@ -685,3 +712,33 @@ def test_nothing_leaks(site):
     round_()
     print(f"{before} MB, then {held()} MB")
     assert held() - before < 15
+
+
+@pytest.mark.parametrize("encoding,conf", [("br", "brotli_comp_level 6;"), ("br", "brotli_comp_level 9;"),
+                                           ("zstd", "zstd_comp_level 19;")])
+def test_memory_is_limited(site, encoding, conf):
+    """One HTTP/2 connection with many requests, whose client takes nothing"""
+    s = site(conf=conf, http="compress_memory 64m;", workers=1)
+    s.file("i.html", page(2_000_000))
+    pid, = s.s.workers()
+
+    def held():
+        return int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{pid}/status").read())[1]) >> 10
+
+    def frame(kind, flags, stream, data=b""):
+        return struct.pack(">I", len(data))[1:] + bytes([kind, flags]) + struct.pack(">I", stream) + data
+
+    def line(name, value):
+        return b"\x00" + bytes([len(name)]) + name + bytes([len(value)]) + value
+    ask = b"\x82\x86" + b"".join(line(*h) for h in (
+        (b":path", b"/files/i.html"), (b":authority", b"a"), (b"accept-encoding", encoding.encode())))
+    before, c = held(), Client(s.port)
+    c.sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, struct.pack(">HI", 4, 0))
+                   + b"".join(frame(1, 5, 1 + 2 * i, ask) for i in range(100)))
+    time.sleep(2)
+    assert held() - before < 200
+    # others get theirs all the same, and with full strength once those have left
+    small = s.get("/files/i.html", accept=encoding)
+    assert unpack(small) == page(2_000_000)
+    c.close()
+    wait_for(lambda: len(s.get("/files/i.html", accept=encoding).body) < 0.95 * len(small.body), what="memory")
