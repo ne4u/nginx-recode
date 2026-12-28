@@ -1,11 +1,10 @@
 //! zstd and brotli, a piece at a time. Knows nothing of nginx.
 
-use core::ffi::c_int;
+use core::cell::Cell;
 use core::mem::MaybeUninit;
-use core::ptr::NonNull;
 
-use mbrotli::{Compressor, EncoderConfig, EncoderSessionOwned, EncoderStatus, InputSize, Operation, Quality, Window};
-use zstd_sys as zs;
+use mbrotli::Quality;
+use mzstd::{CompressionParams, Level, LongDistanceMatching, Strategy};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algorithm {
@@ -112,21 +111,35 @@ impl Settings {
     /// About how much memory an encoder takes for `len` bytes, or for any amount.
     pub fn memory(&self, len: Option<u64>) -> usize {
         match self.algorithm {
-            // SAFETY: the parameters are our own, and freed here.
-            Algorithm::Zstd => unsafe {
-                let params = zs::ZSTD_createCCtxParams();
-                if params.is_null() {
-                    return usize::MAX;
-                }
-                for (what, value) in self.zstd_parameters(len) {
-                    zs::ZSTD_CCtxParams_setParameter(params, what, value);
-                }
-                let size = zs::ZSTD_estimateCStreamSize_usingCCtxParams(params);
-                zs::ZSTD_freeCCtxParams(params);
-                if zs::ZSTD_isError(size) != 0 { usize::MAX } else { size }
-            },
+            Algorithm::Zstd => self.zstd_memory(len),
             Algorithm::Brotli => self.brotli_memory(len),
         }
+    }
+
+    /// Its tables, its window, and what it needs for a block.
+    fn zstd_memory(&self, len: Option<u64>) -> usize {
+        let Ok(level) = Level::try_from(self.level) else {
+            return usize::MAX;
+        };
+        let (window, hint) = self.zstd_size(len);
+        let params = CompressionParams::for_level(level, hint.into(), 0);
+        let table = |log: Option<u32>| 4 << log.unwrap_or(0).min(window + 1);
+        let chains = match params.strategy() {
+            Some(Strategy::Fast) => 0,
+            _ => table(params.chain_log()),
+        };
+        let parser = if self.level >= 13 { 600 << 10 } else { 0 };
+        let block = 1 << window.min(17);
+        table(params.hash_log()) + chains + parser + (1 << window) + 6 * block + (32 << 10)
+    }
+
+    /// Its window, and the length that it chooses its tables for.
+    fn zstd_size(&self, len: Option<u64>) -> (u32, u32) {
+        let window = window_for(self.window.min(ZSTD_WINDOW), 10, len);
+        // Without any, its tables are for a window of 8 MB: 86 MB of them at
+        // level 19.
+        let hint = len.unwrap_or(1 << window).min(i32::MAX as u64);
+        (window, hint as u32)
     }
 
     /// Fits what was measured with windows of 64 kB to 16 MB, and responses of
@@ -182,22 +195,6 @@ impl Settings {
         self
     }
 
-    fn zstd_parameters(&self, len: Option<u64>) -> [(zs::ZSTD_cParameter, c_int); 3] {
-        let window = window_for(self.window.min(ZSTD_WINDOW), 10, len);
-        // Not the size itself, as zstd fails if that is wrong. Without any, its
-        // tables are for a window of 8 MB: 86 MB of them at level 19.
-        let hint = len.unwrap_or(1 << window);
-        [
-            (zs::ZSTD_cParameter::ZSTD_c_compressionLevel, self.level),
-            (zs::ZSTD_cParameter::ZSTD_c_windowLog, window as c_int),
-            // ZSTD_c_srcSizeHint
-            (
-                zs::ZSTD_cParameter::ZSTD_c_experimentalParam7,
-                c_int::try_from(hint).unwrap_or(c_int::MAX),
-            ),
-        ]
-    }
-
     /// The same, but fast enough for any amount.
     pub fn cheap(mut self) -> Self {
         self.level = self.level.min(match self.algorithm {
@@ -219,22 +216,42 @@ pub enum Then {
 }
 
 enum Inner {
-    Zstd(NonNull<zs::ZSTD_CCtx>),
-    Brotli(Box<EncoderSessionOwned>),
+    Zstd(Zstd),
+    Brotli(Box<mbrotli::EncoderSessionOwned>),
 }
 
 pub struct Encoder {
     inner: Inner,
 }
 
-// SAFETY: zstd does not tie its state to a thread, and the other one is `Send`.
-unsafe impl Send for Encoder {}
-const _: fn() = || {
-    fn is_send<T: Send>() {}
-    is_send::<EncoderSessionOwned>();
-};
-
 pub type Failed = &'static str;
+
+/// How much an encoder may hold that is kept for the next response.
+const SPARE: usize = 5 << 20;
+
+thread_local! {
+    /// The last one that was done. Its memory would go back to the system, only
+    /// to be fetched again page by page: up to half the time of a response.
+    static LAST: Cell<Option<mzstd::Compressor>> = const { Cell::new(None) };
+}
+
+/// None only while it is dropped.
+struct Zstd(Option<mzstd::EncoderSessionOwned>);
+
+impl Drop for Zstd {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take()
+            // Never one that has failed, or stopped halfway.
+            && session.is_finished()
+        {
+            let done = session.into_compressor();
+            if done.retained_bytes() <= SPARE {
+                // An error: the thread is about to end.
+                let _ = LAST.try_with(|last| last.set(Some(done)));
+            }
+        }
+    }
+}
 
 impl Encoder {
     /// `len`: how much there will be, if known. A wrong one costs memory or
@@ -247,30 +264,45 @@ impl Encoder {
     }
 
     fn zstd(settings: &Settings, len: Option<u64>) -> Result<Self, Failed> {
-        // SAFETY: a context of our own, which `new` owns from here on.
-        let ctx = NonNull::new(unsafe { zs::ZSTD_createCCtx() }).ok_or("no memory for zstd")?;
-        let new = Self {
-            inner: Inner::Zstd(ctx),
-        };
-        for (what, value) in settings.zstd_parameters(len) {
-            // SAFETY: as above.
-            let code = unsafe { zs::ZSTD_CCtx_setParameter(ctx.as_ptr(), what, value) };
-            if unsafe { zs::ZSTD_isError(code) } != 0 {
-                return Err("zstd does not take a setting");
+        const SETTING: Failed = "zstd does not take a setting";
+        let (window, hint) = settings.zstd_size(len);
+        let config = mzstd::EncoderConfig::new()
+            .with_level(Level::try_from(settings.level).map_err(|_| SETTING)?)
+            .with_params(CompressionParams::default().with_window_log(window))
+            // Not as the size itself, as it fails if that is wrong.
+            .with_size_hint(Some(hint))
+            // No level here has any use for it, and it has lost data before:
+            // GHSA-5p53-vq4f-66pr.
+            .with_long_distance_matching(LongDistanceMatching::Disabled);
+        // It never gives memory back, and `memory` would not know of that. But it
+        // grows a little when it is used again, and has to fit then, too.
+        let most = settings.memory(len) / 2 * 3;
+        let compressor = match LAST.take() {
+            Some(mut last) if last.retained_bytes() <= most => last.reconfigure(config).map(|()| last),
+            other => {
+                LAST.set(other);
+                mzstd::Compressor::new(config)
             }
-        }
-        Ok(new)
+        };
+        let session = compressor
+            .map_err(|_| SETTING)?
+            .into_session(mzstd::InputSize::Unknown.into());
+        Ok(Self {
+            inner: Inner::Zstd(Zstd(Some(session))),
+        })
     }
 
     fn brotli(settings: &Settings, len: Option<u64>) -> Result<Self, Failed> {
         const SETTING: Failed = "brotli does not take a setting";
         let level = u8::try_from(settings.level.max(0)).map_err(|_| SETTING)?;
-        let config = EncoderConfig::new()
+        let config = mbrotli::EncoderConfig::new()
             .with_quality(Quality::try_from(level).map_err(|_| SETTING)?)
-            .with_window(Window::standard(settings.brotli_window(len) as u8).map_err(|_| SETTING)?);
+            .with_window(mbrotli::Window::standard(settings.brotli_window(len) as u8).map_err(|_| SETTING)?);
         // Like C's size hint: it chooses the tables, and may be wrong.
-        let size = len.map_or(InputSize::Unknown, |len| InputSize::Exact(len.min(BROTLI_HINT)));
-        let session = Compressor::new(config)
+        let size = len.map_or(mbrotli::InputSize::Unknown, |len| {
+            mbrotli::InputSize::Exact(len.min(BROTLI_HINT))
+        });
+        let session = mbrotli::Compressor::new(config)
             .map_err(|_| SETTING)?
             .into_session(size.into())
             .map_err(|_| "no memory for brotli")?;
@@ -288,52 +320,43 @@ impl Encoder {
         then: Then,
         room: &mut [MaybeUninit<u8>],
     ) -> Result<(usize, bool), Failed> {
-        let space = room.len();
-        let written;
-        let all = match &mut self.inner {
-            Inner::Zstd(ctx) => {
-                let mut from = zs::ZSTD_inBuffer {
-                    src: input.as_ptr().cast(),
-                    size: input.len(),
-                    pos: 0,
-                };
-                let mut to = zs::ZSTD_outBuffer {
-                    dst: room.as_mut_ptr().cast(),
-                    size: space,
-                    pos: 0,
-                };
+        let (taken, written, finished, waits) = match &mut self.inner {
+            Inner::Zstd(Zstd(session)) => {
+                let session = session.as_mut().ok_or("zstd is gone")?;
                 let how = match then {
-                    Then::GoOn => zs::ZSTD_EndDirective::ZSTD_e_continue,
-                    Then::Flush => zs::ZSTD_EndDirective::ZSTD_e_flush,
-                    Then::End => zs::ZSTD_EndDirective::ZSTD_e_end,
+                    Then::GoOn => mzstd::Operation::Continue,
+                    Then::Flush => mzstd::Operation::Flush,
+                    Then::End => mzstd::Operation::End,
                 };
-                // SAFETY: both buffers are ours, with their real sizes.
-                let left = unsafe { zs::ZSTD_compressStream2(ctx.as_ptr(), &mut to, &mut from, how) };
-                if unsafe { zs::ZSTD_isError(left) } != 0 {
-                    return Err("zstd failed");
-                }
-                *input = &input[from.pos..];
-                written = to.pos;
-                match then {
-                    // It may have more to give.
-                    Then::GoOn => input.is_empty() && written < space,
-                    _ => left == 0,
-                }
+                let done = session.process_uninit(input, room, how).map_err(|_| "zstd failed")?;
+                let status = done.status;
+                (
+                    done.consumed,
+                    done.produced,
+                    status == mzstd::EncoderStatus::Finished,
+                    status == mzstd::EncoderStatus::NeedsInput,
+                )
             }
             Inner::Brotli(session) => {
                 let how = match then {
-                    Then::GoOn => Operation::Process,
-                    Then::Flush => Operation::Flush,
-                    Then::End => Operation::Finish,
+                    Then::GoOn => mbrotli::Operation::Process,
+                    Then::Flush => mbrotli::Operation::Flush,
+                    Then::End => mbrotli::Operation::Finish,
                 };
                 let done = session.process_uninit(input, room, how).map_err(|_| "brotli failed")?;
-                *input = &input[done.consumed..];
-                written = done.produced;
-                match then {
-                    Then::End => done.status == EncoderStatus::Finished,
-                    _ => input.is_empty() && done.status == EncoderStatus::NeedsInput,
-                }
+                let status = done.status;
+                (
+                    done.consumed,
+                    done.produced,
+                    status == mbrotli::EncoderStatus::Finished,
+                    status == mbrotli::EncoderStatus::NeedsInput,
+                )
             }
+        };
+        *input = &input[taken..];
+        let all = match then {
+            Then::End => finished,
+            _ => input.is_empty() && waits,
         };
         Ok((written, all))
     }
@@ -355,15 +378,6 @@ impl Encoder {
     }
 }
 
-impl Drop for Encoder {
-    fn drop(&mut self) {
-        if let Inner::Zstd(ctx) = self.inner {
-            // SAFETY: nobody else has it.
-            unsafe { zs::ZSTD_freeCCtx(ctx.as_ptr()) };
-        }
-    }
-}
-
 /// The smallest window that has room for all of `len`, up to `most`.
 fn window_for(most: u32, least: u32, len: Option<u64>) -> u32 {
     let needed = len.map_or(most, |len| u64::BITS - len.max(1).leading_zeros());
@@ -372,11 +386,11 @@ fn window_for(most: u32, least: u32, len: Option<u64>) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use core::cell::Cell;
     use core::ptr;
     use std::alloc::{GlobalAlloc, Layout, System};
 
     use brotlic_sys as br;
+    use zstd_sys as zs;
 
     use super::*;
 
@@ -580,11 +594,13 @@ mod tests {
                 level,
                 window: 20,
             };
+            let data = text(5000);
+            let mut out = Vec::with_capacity(10_000);
+            let before = HELD.get().0;
+            HELD.set((before, before));
             let mut e = Encoder::new(&s, len).unwrap();
-            e.whole_step(&text(5000), Then::GoOn, &mut Vec::new()).unwrap();
-            let Inner::Zstd(ctx) = e.inner else { unreachable!() };
-            // SAFETY: it is ours.
-            unsafe { zs::ZSTD_sizeof_CCtx(ctx.as_ptr()) }
+            e.whole_step(&data, Then::GoOn, &mut out).unwrap();
+            HELD.get().1 - before
         };
         assert!(held(3, Some(5000)) < 200 << 10, "{}", held(3, Some(5000)));
         assert!(held(3, None) < 3 << 20, "{}", held(3, None));
@@ -700,6 +716,7 @@ mod tests {
         for s in all() {
             for len in [5000, 60_000, 100_000, data.len()] {
                 let mut out = Vec::with_capacity(len + 10_000);
+                LAST.take();
                 let before = HELD.get().0;
                 HELD.set((before, before));
                 let mut e = Encoder::new(&s, Some(len as u64)).unwrap();
@@ -708,11 +725,7 @@ mod tests {
                     e.whole_step(piece, Then::GoOn, &mut out).unwrap();
                 }
                 e.whole_step(&[], Then::End, &mut out).unwrap();
-                let really = match e.inner {
-                    // SAFETY: it is ours.
-                    Inner::Zstd(ctx) => unsafe { zs::ZSTD_sizeof_CCtx(ctx.as_ptr()) },
-                    Inner::Brotli(_) => (HELD.get().1 - before) as usize,
-                };
+                let really = (HELD.get().1 - before) as usize;
                 drop(e);
                 let guess = s.memory(Some(len as u64));
                 // Too much is better than not enough.
@@ -727,6 +740,32 @@ mod tests {
                 );
             }
             assert!(s.small().memory(None) < 700 << 10, "{s:?}: {}", s.small().memory(None));
+        }
+    }
+
+    /// The next response of that size gets it. But the memory of a large one must
+    /// not stay with a small one, for which `memory` counts far less.
+    #[test]
+    fn a_spare_one_has_to_fit() {
+        let data = text(600_000);
+        let zstd = |level, window| Settings::new(Algorithm::Zstd, level, window);
+        for (small, len) in [(zstd(3, 20), 5000), (zstd(1, 16), data.len())] {
+            let mut out = Vec::with_capacity(data.len() * 2);
+            LAST.take();
+            let before = HELD.get().0;
+            for turn in 0..8 {
+                let mut large = Encoder::new(&zstd(6, 20), Some(data.len() as u64)).unwrap();
+                assert!(LAST.take().is_none(), "not used again in turn {turn}");
+                out.clear();
+                large.whole_step(&data, Then::End, &mut out).unwrap();
+                drop(large);
+                assert!(HELD.get().0 - before > 2 << 20, "nothing was kept");
+            }
+            let mut e = Encoder::new(&small, Some(len as u64)).unwrap();
+            e.whole_step(&data[..len], Then::GoOn, &mut out).unwrap();
+            LAST.take();
+            let (really, guess) = ((HELD.get().0 - before) as usize, small.memory(Some(len as u64)));
+            assert!(really < 2 * guess, "{small:?} {len}: {guess}, {really}");
         }
     }
 
@@ -767,6 +806,50 @@ mod tests {
                     assert_ne!(br::BrotliEncoderIsFinished(state), 0);
                     br::BrotliEncoderDestroyInstance(state);
                     theirs.len() - room
+                };
+                assert!(ours == theirs[..n], "{s:?} {len}: {} and {n}", ours.len());
+            }
+        }
+    }
+
+    /// The same, for all levels of zstd.
+    #[test]
+    fn the_same_as_facebook() {
+        let data = text(300_000);
+        for s in all().filter(|s| s.algorithm == Algorithm::Zstd) {
+            for len in [1, 5000, 70_000, data.len()] {
+                let mut ours = Vec::with_capacity(len + 10_000);
+                let mut e = Encoder::new(&s, Some(len as u64)).unwrap();
+                e.whole_step(&data[..len], Then::End, &mut ours).unwrap();
+                let mut theirs = vec![0u8; len + 10_000];
+                // SAFETY: both buffers have their real sizes.
+                let n = unsafe {
+                    let ctx = zs::ZSTD_createCCtx();
+                    for (what, value) in [
+                        (zs::ZSTD_cParameter::ZSTD_c_compressionLevel, s.level),
+                        (
+                            zs::ZSTD_cParameter::ZSTD_c_windowLog,
+                            window_for(s.window, 10, Some(len as u64)) as i32,
+                        ),
+                        // ZSTD_c_srcSizeHint
+                        (zs::ZSTD_cParameter::ZSTD_c_experimentalParam7, len as i32),
+                    ] {
+                        assert_eq!(zs::ZSTD_isError(zs::ZSTD_CCtx_setParameter(ctx, what, value)), 0);
+                    }
+                    let mut from = zs::ZSTD_inBuffer {
+                        src: data.as_ptr().cast(),
+                        size: len,
+                        pos: 0,
+                    };
+                    let mut to = zs::ZSTD_outBuffer {
+                        dst: theirs.as_mut_ptr().cast(),
+                        size: theirs.len(),
+                        pos: 0,
+                    };
+                    let how = zs::ZSTD_EndDirective::ZSTD_e_end;
+                    assert_eq!(zs::ZSTD_compressStream2(ctx, &mut to, &mut from, how), 0);
+                    zs::ZSTD_freeCCtx(ctx);
+                    to.pos
                 };
                 assert!(ours == theirs[..n], "{s:?} {len}: {} and {n}", ours.len());
             }

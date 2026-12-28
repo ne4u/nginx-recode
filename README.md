@@ -27,17 +27,18 @@ zstd 1 to 3, there is little difference.
 | **Memory that one connection can take**, 128 requests for 2 MB, nothing read | | |
 | brotli 6 | 615 MB | 147 MB |
 | brotli 9 | 4,501 MB | 188 MB |
-| zstd 19 | worker killed at the test's limit of 6 GB | 178 MB |
+| zstd 19 | worker killed at the test's limit of 6 GB | 173 MB |
 
 - **Processor time:** 13 to 16% less for a conversion to WebP, with files of the same
-  size. 12 to 17% less for pages of 60 and 600 kB with brotli 6 and zstd 1 to 3, with
-  sizes within 1%.
+  size. For pages of 60 and 600 kB 12 to 13% less with brotli 6, and 3 to 32% less with
+  zstd 1 to 3, with sizes within 1%.
 - **GIF images work**, animations included. `image_filter` answers them with a 415.
 - **Damaged images go out unchanged.** `image_filter` converts a JPEG that was cut off.
 - **`Accept` is looked at.** `image_filter` sends WebP to every client.
 - **Not better:** with zstd 1 and 3, other requests wait about as long as before, and
-  zstd 1 takes about as much memory. A page of 5 kB takes about 10% more processor
-  time at some levels, which is 0.003 to 0.012 ms.
+  zstd 1 takes more memory: 149 MB in the test above, where the old module took 91 MB.
+  A page of 5 kB takes about 10% more processor time at some levels, which is 0.003 to
+  0.012 ms.
 
 Measured in December 2026 with made-up pages and photos, in Angie 1.12.6 with one
 worker, on an ARM Mac. Other machines give other figures. The old modules used
@@ -160,7 +161,8 @@ with brotli 6, 19 MB with zstd 19, and 40 MB with brotli 9. Small ones take far 
 A client that reads slowly keeps that for as long as it likes, and can ask for a
 hundred responses in one connection. So when `compress_memory` is used up, new
 responses are compressed at zstd level 1 or brotli level 0 with a window of 64k, which
-takes about as much memory as gzip, until others have ended.
+takes about as much memory as gzip, until others have ended. On top of that, each thread
+keeps up to 5 MB from its last zstd response for the next one of about that size.
 
 `$compress_ratio`, `$compress_in` and `$compress_out` are for logs: `4.31`, and the
 bytes before and after. Empty for what this module did not compress.
@@ -270,8 +272,9 @@ on it requires a commercial license. See `LICENSE`.
 
 A built module contains [libwebp](https://chromium.googlesource.com/webm/libwebp)
 (BSD-3-Clause, Copyright 2010, Google Inc.),
+[mzstd](https://github.com/M-Compressors/mzstd) (MIT or Apache-2.0), a port of
 [zstd](https://github.com/facebook/zstd) (BSD-3-Clause, Copyright Meta Platforms,
-Inc. and affiliates), [mbrotli](https://github.com/M-Compressors/mbrotli) (MIT or
+Inc. and affiliates) to Rust, [mbrotli](https://github.com/M-Compressors/mbrotli) (MIT or
 Apache-2.0), a port of [brotli](https://github.com/google/brotli) (MIT, Copyright 2009,
 2010, 2013-2016 by the Brotli Authors) to Rust, and Rust crates under MIT, Apache-2.0, Zlib or
 similar licenses. `cargo metadata` lists them.

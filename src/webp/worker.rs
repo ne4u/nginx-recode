@@ -201,6 +201,7 @@ impl Worker {
                 continue;
             };
             let Some(job) = self.jobs.remove(&key) else { continue };
+            let mut original = "SKIPPED";
             let answer = match outcome {
                 Outcome::Webp(webp) => {
                     self.keep(&key, Some(&webp), 0);
@@ -211,8 +212,16 @@ impl Worker {
                     self.keep(&key, None, 0);
                     Answer::Original
                 }
-                Outcome::NotNow(why) => {
-                    ngx_log_error!(NGX_LOG_INFO, log, "recode: image not converted: {why}");
+                Outcome::TooLong => {
+                    ngx_log_error!(NGX_LOG_INFO, log, "recode: image not converted: took too long");
+                    self.keep(&key, None, now() + LATER);
+                    // The time of who has waited from the start is up as well, and
+                    // this can come before their timer.
+                    original = "TIMEOUT";
+                    Answer::Original
+                }
+                Outcome::NoMemory => {
+                    ngx_log_error!(NGX_LOG_INFO, log, "recode: image not converted: out of memory");
                     self.keep(&key, None, now() + LATER);
                     Answer::Original
                 }
@@ -225,7 +234,7 @@ impl Worker {
             for (i, ctx) in job.waiting.into_iter().enumerate() {
                 unsafe {
                     (*ctx).status = match answer {
-                        Answer::Original => "SKIPPED",
+                        Answer::Original => original,
                         Answer::Webp(_) if i == 0 => "CONVERTED",
                         Answer::Webp(_) => "SHARED",
                     };
