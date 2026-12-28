@@ -1,0 +1,19 @@
+[package]
+name = "recode-image"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "JPEG, PNG and GIF images as WebP"
+publish = false
+
+[dependencies]
+crc32fast = "1.5"
+libwebp-sys = "0.14.5"
+png = "0.18.1"
+weezl = "0.1"
+zune-core = "0.5"
+zune-jpeg = "0.5.19"
+
+[lints.rust]
+# Set by cargo-fuzz.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

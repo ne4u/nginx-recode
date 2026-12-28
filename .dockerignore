@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!rustfmt.toml
+!image
+image/fuzz/target
+!tests/pictures.py

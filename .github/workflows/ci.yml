@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # scripts/test.sh, on the processors that coreX's images are made for.
+  test:
+    name: Test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    env:
+      COREX_PLAT: ${{ github.workspace }}/corex-plat
+      NGINX_XNGIN: ${{ github.workspace }}/nginx-xngin
+    steps:
+      - uses: actions/checkout@v7
+        with: { path: nginx-recode }
+      - uses: actions/checkout@v7
+        with: { repository: ne4u/corex-plat, path: corex-plat }
+      - uses: actions/checkout@v7
+        with: { repository: ne4u/nginx-xngin, path: nginx-xngin }
+
+      # AWS-LC and Angie take far longer to compile than the module. The image
+      # is the one that scripts/common.sh would build.
+      - id: angie
+        uses: actions/cache@v5
+        with:
+          path: angie-build.tar.zst
+          key: angie-build-${{ matrix.arch }}-${{ hashFiles('corex-plat/angie/Dockerfile') }}
+      - name: Build Angie
+        if: steps.angie.outputs.cache-hit != 'true'
+        run: |
+          docker build --target angie-build -f corex-plat/angie/Dockerfile -t corex-angie-build:local corex-plat
+          docker save corex-angie-build:local | zstd -T0 -o angie-build.tar.zst
+      - name: Load Angie
+        if: steps.angie.outputs.cache-hit == 'true'
+        run: zstd -dc angie-build.tar.zst | docker load
+
+      - run: nginx-recode/scripts/test.sh
+      - run: nginx-recode/scripts/fuzz.sh 60 2
