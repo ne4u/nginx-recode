@@ -25,7 +25,7 @@ zstd 1 to 3, there is little difference.
 | while pages of 1 MB get zstd 9 | 14 ms | 0.15 ms |
 | **The same photo again**, a JPEG of 3.5 MB | 530 ms, converted each time | 2.7 ms, from the cache |
 | **Memory that one connection can take**, 128 requests for 2 MB, nothing read | | |
-| brotli 6 | 615 MB | 142 MB |
+| brotli 6 | 615 MB | 147 MB |
 | brotli 9 | 4,501 MB | 188 MB |
 | zstd 19 | worker killed at the test's limit of 6 GB | 178 MB |
 
@@ -142,7 +142,7 @@ gets the directives, and the others do nothing.
 | `zstd_comp_level number` | `1` | up to 22; negative ones are faster and larger |
 | `brotli_comp_level 0–11` | `6` | |
 | `zstd_window size` | `1m` | 1k to 8m. More than 1m hardly helps, and takes memory |
-| `brotli_window size` | `512k` | 1k to 16m |
+| `brotli_window size` | `512k` | 1k to 16m. At levels 0 and 1, 64k at most |
 | `zstd_types`, `brotli_types` | `text/html` | which is always one of them. `*` for all |
 | `zstd_min_length`, `brotli_min_length` | `20` | by `Content-Length`, if there is one |
 | `zstd_buffers`, `brotli_buffers` | `8 16k` | number and size, for what the client has not taken yet |
@@ -159,8 +159,8 @@ A long response takes about 2 MB of memory while it is in progress with zstd 1, 
 with brotli 6, 19 MB with zstd 19, and 40 MB with brotli 9. Small ones take far less.
 A client that reads slowly keeps that for as long as it likes, and can ask for a
 hundred responses in one connection. So when `compress_memory` is used up, new
-responses are compressed at level 1 with a window of 64k, which takes about as much
-memory as gzip, until others have ended.
+responses are compressed at zstd level 1 or brotli level 0 with a window of 64k, which
+takes about as much memory as gzip, until others have ended.
 
 `$compress_ratio`, `$compress_in` and `$compress_out` are for logs: `4.31`, and the
 bytes before and after. Empty for what this module did not compress.
@@ -271,6 +271,7 @@ on it requires a commercial license. See `LICENSE`.
 A built module contains [libwebp](https://chromium.googlesource.com/webm/libwebp)
 (BSD-3-Clause, Copyright 2010, Google Inc.),
 [zstd](https://github.com/facebook/zstd) (BSD-3-Clause, Copyright Meta Platforms,
-Inc. and affiliates), [brotli](https://github.com/google/brotli) (MIT, Copyright 2009,
-2010, 2013-2016 by the Brotli Authors) and Rust crates under MIT, Apache-2.0, Zlib or
+Inc. and affiliates), [mbrotli](https://github.com/M-Compressors/mbrotli) (MIT or
+Apache-2.0), a port of [brotli](https://github.com/google/brotli) (MIT, Copyright 2009,
+2010, 2013-2016 by the Brotli Authors) to Rust, and Rust crates under MIT, Apache-2.0, Zlib or
 similar licenses. `cargo metadata` lists them.

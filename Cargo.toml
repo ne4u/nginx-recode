@@ -15,8 +15,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 blake3 = "1.8"
-brotlic-sys = "0.2.5"
 libc = "0.2"
+# This very version: it is young, and an update is to be looked at first.
+mbrotli = { version = "=0.5.23", default-features = false, features = ["std", "compression"] }
 recode-image = { path = "image" }
 # From git until a release can build against Angie (nginx/ngx-rust#349).
 ngx = { git = "https://github.com/nginx/ngx-rust", rev = "ebbcd514ee7a336fa4b622232170d8a16763a9ca", default-features = false, features = ["std"] }
@@ -25,6 +26,10 @@ nginx-sys = { git = "https://github.com/nginx/ngx-rust", rev = "ebbcd514ee7a336f
 
 # "experimental": what zstd says of the memory it will take.
 zstd-sys = { version = "2.2.1", default-features = false, features = ["experimental"] }
+
+[dev-dependencies]
+# Unpacks what mbrotli made, and has to come to the same bytes.
+brotlic-sys = "0.2.5"
 
 [build-dependencies]
 cc = "1.2"
@@ -41,3 +46,9 @@ strip = true
 # Not "abort": a panic would end the worker and every connection it has. See
 # src/guard.rs.
 panic = "unwind"
+
+# For the unit tests, which measure time: the C libraries are always optimized.
+[profile.dev.package.mbrotli]
+opt-level = 3
+[profile.dev.package.fearless_simd]
+opt-level = 3
