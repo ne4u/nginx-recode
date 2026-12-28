@@ -376,7 +376,8 @@ def test_next_to_the_modules_it_replaces(site, ours):
 
 
 def test_variables(site):
-    s = site()
+    # two would write the log in any order: a response is logged after it is sent
+    s = site(workers=1)
     body = page(60_000)
     s.page("/i", body)
     s.page("/chunked", body, how="chunked")
@@ -395,8 +396,9 @@ SAVED = """log_format s '$uri|$compress_saved|$gzip_saved|$status'; access_log _
 
 def test_bytes_saved(site):
     """what Angie's metric module adds up"""
+    # two would write the log in any order: a response is logged after it is sent
     s = site(http=SAVED, conf="metric saved ours=$compress_saved; metric saved gzip=$gzip_saved; zstd_min_length 1;",
-             server="location /status/ { api /status/; }")
+             server="location /status/ { api /status/; }", workers=1)
     body, noise = page(60_000), random.Random(1).randbytes(200)
     s.page("/i", body)
     s.page("/chunked", body, how="chunked")
