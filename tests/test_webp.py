@@ -319,6 +319,22 @@ def test_same_image_is_converted_once(site, cache):
     assert sorted(log) == sorted(["CONVERTED"] + ["SHARED"] * 6 + ["HIT" if cache != "0" else "CONVERTED"])
 
 
+def test_bytes_saved(site):
+    """also when the WebP was there already, and not for what goes out as it came"""
+    s = site(http="log_format s '$uri|$webp_saved'; access_log __ROOT__/saved.log s;")
+    image, small = save(photo(picture())), save(picture(), "PNG")[:200]
+    s.page("/i", image)
+    s.page("/damaged", small)
+    got = [s.get("/i"), s.get("/i")]
+    s.get("/i", accept="image/png")
+    s.get("/damaged")
+    Client(s.port).send("/i", method="HEAD", Accept=WEBP).recv()
+    log = wait_for(lambda: (t := (s.s.root / "saved.log").read_text().splitlines())[4:] and t, what="5 lines")
+    saved = len(image) - len(got[0].body)
+    assert saved > 1000 and got[0].body == got[1].body
+    assert log == [f"/i|{saved}"] * 2 + ["/i|-", "/damaged|-", "/i|-"]
+
+
 def test_nobody_waits_any_more(site):
     """neither the thread nor the places are kept"""
     s = site(conf="webp_method 6; webp_timeout 25s;", http="webp_threads 1; webp_queue 1;", workers=1)
@@ -425,14 +441,6 @@ def test_crowd_and_aborts(site):
     wait_for(lambda: s.get("/new").headers["Content-Type"] == "image/webp")
 
 
-@pytest.fixture(scope="module")
-def certificate(tmp_path_factory):
-    d = tmp_path_factory.mktemp("cert")
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-                    "-subj", "/CN=x", "-keyout", d / "key", "-out", d / "crt"], check=True, capture_output=True)
-    return f"ssl_certificate {d}/crt; ssl_certificate_key {d}/key;"
-
-
 @pytest.mark.parametrize("version", [2, 3])
 def test_streams_and_resets(site, certificate, version):
     s = site(conf="webp_method 5;", workers=1,
@@ -440,17 +448,8 @@ def test_streams_and_resets(site, certificate, version):
              server=f"listen 127.0.0.1:__PORT__ quic; {certificate} keepalive_timeout 2s;" if version == 3 else "")
     for i in range(20):
         s.page(f"/{i}", save(photo(picture(600 + i, 400))))
-    urls = [f"http{'s' if version == 3 else ''}://127.0.0.1:{s.port}/{i}" for i in range(20)]
-    out = [x for i in range(20) for x in ("-o", str(s.s.root / f"h{i}"))]
-    curl = ["curl", "-sSk", "--http3-only" if version == 3 else "--http2-prior-knowledge", "-Z", "-H", f"Accept: {WEBP}", *out, *urls]
-    for wait in (0.01, 0.05, 0.1, 0.2):         # all streams of the connection end at once
-        c = subprocess.Popen(curl)
-        time.sleep(wait)
-        c.kill()
-        c.wait()
-    assert subprocess.run(curl, timeout=30).returncode == 0
-    for i in range(20):
-        im = p.load((s.s.root / f"h{i}").read_bytes())
+    for i, data in enumerate(lab.streams(s.s, f"Accept: {WEBP}", version)):
+        im = p.load(data)
         assert im.format == "WEBP" and im.size == (600 + i, 400)
 
 

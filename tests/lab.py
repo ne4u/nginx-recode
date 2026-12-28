@@ -12,14 +12,19 @@ import threading
 import time
 from pathlib import Path
 
+import brotli
+import zstandard
+
 MODULES = Path("/usr/lib/angie/modules")
 RELEASE = Path("/out/ngx_http_recode_module.so")
 HOOKS = Path("/out/ngx_http_recode_module_test.so")
-# The ones coreX loads, in its order: _DYNAMIC_MODULES in backend/app/services/angie.py.
+# The other ones coreX loads, in its order: _DYNAMIC_MODULES in backend/app/services/angie.py.
 COREX = [MODULES / f"{name}.so" for name in (
-    "ngx_http_xngin_module", "ngx_http_brotli_filter_module", "ngx_http_brotli_static_module",
-    "ngx_http_zstd_filter_module", "ngx_http_geoip2_module", "ngx_http_headers_more_filter_module",
-    "ngx_http_dynamic_limit_req_module", "ngx_http_cache_purge_module", "ngx_http_image_filter_module")]
+    "ngx_http_xngin_module", "ngx_http_geoip2_module", "ngx_http_headers_more_filter_module",
+    "ngx_http_dynamic_limit_req_module", "ngx_http_cache_purge_module")]
+# The ones it had before this module. Newer images do not have them.
+OLD = [path for name in ("brotli_filter", "brotli_static", "zstd_filter", "image_filter")
+       if (path := MODULES / f"ngx_http_{name}_module.so").exists()]
 
 # Tests run in several processes, each of which needs its own.
 _ports = itertools.count(20000 + 1000 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0")[2:]))
@@ -44,6 +49,13 @@ def descendants(pid):
     return {int(k) for k in kids}
 
 
+def command(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return b""
+
+
 class Angie:
     def __init__(self, root, modules, server, http="", workers=2):
         self.root, self.port = root, next(_ports)
@@ -51,13 +63,15 @@ class Angie:
         self.killed = 0         # by the test
         self.conf = root / "angie.conf"
         self.write(modules, server, http, workers)
-        self.proc = subprocess.Popen(["angie", "-c", self.conf], stderr=subprocess.PIPE, text=True)
+        # who uses memory after it was freed gets to see that
+        self.proc = subprocess.Popen(["angie", "-c", self.conf], stderr=subprocess.PIPE, text=True,
+                                     env=os.environ | {"MALLOC_PERTURB_": "165"})
         wait_for(self.answers, what=f"Angie to start: {self.errors()}")
 
     def write(self, modules, server, http="", workers=2):
         load = "\n".join(f"load_module {m};" for m in modules)
-        server, http = (t.replace("__LOG__", f"{self.root}/access.log").replace("__PORT__", str(self.port))
-                        for t in (server, http))
+        for name, value in ("LOG", f"{self.root}/access.log"), ("PORT", self.port), ("ROOT", self.root):
+            server, http = (t.replace(f"__{name}__", str(value)) for t in (server, http))
         self.conf.write_text(f"""{load}
 daemon off; user root; worker_processes {workers};
 error_log {self.log} debug; pid {self.root}/pid;
@@ -88,7 +102,11 @@ http {{
         return first.strip(), lines, out.read_bytes() if out.exists() else b""
 
     def workers(self):
-        return descendants(self.proc.pid)
+        """not those that look after a cache"""
+        def named():        # a new process gets its name a moment later
+            kids = {pid: command(pid) for pid in descendants(self.proc.pid)}
+            return [kids] if all(b" process" in name or not name for name in kids.values()) else None
+        return {pid for pid, name in wait_for(named)[0].items() if b"worker process" in name}
 
     def reload_now(self):
         self.proc.send_signal(signal.SIGHUP)
@@ -153,7 +171,8 @@ class Client:
 class Upstream:
     """Answers with what `pages` has for a path: (headers, body, how). <how> is
     "length", "chunked", "close", or for what goes wrong: "short", "cut" (in the
-    chunks) or "stall"."""
+    chunks) or "stall". A <body> that is a function gets the socket, for chunks of
+    its own."""
 
     def __init__(self):
         self.pages, self.hits = {}, 0
@@ -181,11 +200,15 @@ class Upstream:
             self.hits += 1
             status = next((h[8:] for h in headers if h.startswith("Status: ")), "200 OK")
             headers = [h for h in headers if not h.startswith("Status: ")]
+            if callable(body):
+                how = "chunked"
             length = {"chunked": ["Transfer-Encoding: chunked"], "cut": ["Transfer-Encoding: chunked"], "close": []}.get(
-                how, [f"Content-Length: {len(body)}"])
+                how) or [f"Content-Length: {len(body)}"][how == "close":]
             c.sendall("\r\n".join([f"HTTP/1.1 {status}", "Connection: close", *length, *headers]).encode() + b"\r\n\r\n")
             if line[0] == b"HEAD":
                 return
+            if callable(body):
+                return body(c)
             if how in ("short", "stall", "cut"):
                 body = body[:len(body) // 2]
             try:
@@ -225,3 +248,53 @@ class Agent:
     def stop(self):
         self.proc.terminate()
         self.proc.wait(10)
+
+
+def streams(angie, header, version, n=20):
+    """/0 to /<n - 1> as streams of one HTTP/2 or HTTP/3 connection: first with a
+    client that is killed on the way, then all of them"""
+    files = [angie.root / f"stream{i}" for i in range(n)]
+
+    def curl(query):
+        urls = [f"http{'s' if version == 3 else ''}://127.0.0.1:{angie.port}/{i}?{query}" for i in range(n)]
+        return ["curl", "-sSk", "--http3-only" if version == 3 else "--http2-prior-knowledge", "-Z", "-m", "6",
+                "-H", header, *(x for f in files for x in ("-o", str(f))), *urls]
+    for wait in (0.01, 0.05, 0.1, 0.2):         # all streams of the connection end at once
+        c = subprocess.Popen(curl("killed"))
+        time.sleep(wait)
+        c.kill()
+        c.wait()
+    for i in itertools.count():
+        query = re.sub(r"\W", "", header) + str(i)
+        r = subprocess.run(curl(query), capture_output=True, text=True)
+        if r.returncode == 0:
+            return [f.read_bytes() for f in files]
+        # In one of ten of its HTTP/3 connections, curl does not send or read some
+        # streams to the end, without our modules, too. Then no request is left at nginx.
+        log = angie.log.read_text(errors="replace")
+        came, done = (set(re.findall(rf'{what}"/(\d+)\?{query}"', log)) for what in ("", "http finalize request: 0, "))
+        assert version == 3 and r.returncode == 28 and came == done and i < 5, (came - done, r.stderr)
+
+
+class Unpack:
+    """What a browser does with a body that comes in pieces."""
+
+    def __init__(self, encoding):
+        if encoding == "zstd":
+            self.d = zstandard.ZstdDecompressor(max_window_size=8 << 20).decompressobj()
+            self.feed, self.ended = self.d.decompress, lambda: self.d.eof and not self.d.unused_data
+        elif encoding == "br":
+            self.d = brotli.Decompressor()
+            self.feed, self.ended = self.all_of_it, self.d.is_finished
+        else:
+            assert encoding is None, encoding
+            self.feed, self.ended = lambda b: b, lambda: True
+
+
+    def all_of_it(self, data):
+        """it may keep some until it is asked again"""
+        out = more = self.d.process(data)
+        while more and not self.d.is_finished():
+            more = self.d.process(b"")
+            out += more
+        return out

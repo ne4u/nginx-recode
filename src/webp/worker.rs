@@ -3,26 +3,27 @@
 
 use core::cell::RefCell;
 use core::ptr;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ngx::ffi::{
-    NGX_LOG_ALERT, NGX_LOG_INFO, ngx_close_connection, ngx_connection_t, ngx_cycle_t, ngx_event_t, ngx_get_connection,
-    ngx_handle_read_event, ngx_log_t, ngx_time,
-};
+use ngx::ffi::{NGX_LOG_ALERT, NGX_LOG_INFO, ngx_cycle_t, ngx_event_t, ngx_log_t, ngx_time};
 use ngx::ngx_log_error;
 use recode_image::Options;
 
 use super::cache::{Cache, Found, Key};
+use super::convert::{Outcome, Work};
 use super::memory::Buffer;
-use super::pool::{Outcome, Pool, Work};
 use super::zone::ZoneLock;
 use super::{Answer, Ctx, State};
 use crate::guard;
+use crate::pool::Pool;
+use crate::wake::{Bell, Line};
 
 /// Seconds until an image that took too long is tried again.
 const LATER: u32 = 600;
+/// How much less than the worker a thread gets of a busy processor.
+const NICE: i32 = 10;
 /// How long the end of a worker may wait for a conversion to stop.
 const CLOSE: Duration = Duration::from_secs(3);
 
@@ -36,14 +37,14 @@ struct Job {
 }
 
 struct Worker {
-    pool: Pool,
+    pool: Pool<Work>,
     cache: Option<Cache<ZoneLock>>,
     jobs: HashMap<Key, Job>,
     max_jobs: usize,
     last_id: u64,
     /// Those with an answer, on their way to be woken.
-    woken: VecDeque<*mut Ctx>,
-    connection: *mut ngx_connection_t,
+    woken: Line<Ctx>,
+    bell: Bell,
 }
 
 thread_local! {
@@ -72,37 +73,15 @@ pub unsafe fn init(
     cache: Option<Cache<ZoneLock>>,
 ) -> Result<(), &'static str> {
     unsafe {
-        let log = (*cycle).log;
-        let fd = libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC);
-        if fd < 0 {
-            return Err("eventfd() failed");
-        }
-        let connection = ngx_get_connection(fd, log);
-        if connection.is_null() {
-            libc::close(fd);
-            return Err("no connection is left");
-        }
-        (*connection).log = log;
-        let read = (*connection).read;
-        (*read).handler = Some(on_done);
-        (*read).log = log;
-        if ngx_handle_read_event(read, 0) != 0 {
-            ngx_close_connection(connection);
-            return Err("cannot wait for events");
-        }
-        let notify = move || {
-            let one = 1u64;
-            // It can only fail when it was notified already.
-            libc::write(fd, (&raw const one).cast(), size_of::<u64>());
-        };
+        let (bell, ring) = Bell::new(cycle, on_done)?;
         WORKER.set(Some(Worker {
-            pool: Pool::new(threads, notify),
+            pool: Pool::new("recode-webp", threads, NICE, ring),
             cache,
             jobs: HashMap::new(),
             max_jobs: threads + queue,
             last_id: 0,
-            woken: VecDeque::new(),
-            connection,
+            woken: Line::new(),
+            bell,
         }));
         Ok(())
     }
@@ -114,8 +93,7 @@ pub unsafe fn init(
 pub unsafe fn exit() {
     if let Some(mut worker) = WORKER.take() {
         worker.pool.close(CLOSE);
-        // The threads that are left, if any, only write to it.
-        unsafe { ngx_close_connection(worker.connection) };
+        unsafe { worker.bell.close() };
     }
 }
 
@@ -147,13 +125,12 @@ pub unsafe fn start(ctx: *mut Ctx, key: Key, options: Options, limit: Duration, 
         w.last_id += 1;
         let id = w.last_id;
         let work = Work {
-            id,
             image: image.clone(),
             options,
             limit,
             panic,
         };
-        if !w.pool.submit(work) {
+        if w.pool.submit(id, work).is_err() {
             return Start::Answer(Answer::Original, "BUSY");
         }
         w.jobs.insert(
@@ -186,22 +163,19 @@ pub fn leave(ctx: *mut Ctx, key: &Key, keep: bool) {
 /// `ctx` is about to go.
 pub fn forget(ctx: *mut Ctx, key: &Key) {
     leave(ctx, key, false);
-    with(|w| w.woken.retain(|&c| !ptr::eq(c, ctx)));
+    with(|w| w.woken.remove(ctx));
 }
 
 /// Called by nginx when threads have finished something.
 unsafe extern "C" fn on_done(ev: *mut ngx_event_t) {
     unsafe {
-        let connection = (*ev).data.cast::<ngx_connection_t>();
-        let mut count = 0u64;
-        libc::read((*connection).fd, (&raw mut count).cast(), size_of::<u64>());
-
+        Bell::quiet(ev);
         if let Err(said) = guard::guard(|| with(|w| w.collect((*ev).log))) {
             // Those who wait have their timers.
             ngx_log_error!(NGX_LOG_ALERT, (*ev).log, "recode: webp done: {said}");
         }
         // One at a time: each may end others, that wait or are about to be woken.
-        while let Some(ctx) = with(|w| w.woken.pop_front()).flatten() {
+        while let Some(ctx) = with(|w| w.woken.next()).flatten() {
             super::wake(ctx);
         }
     }
@@ -258,7 +232,7 @@ impl Worker {
                     (*ctx).state = State::Ready(answer.clone());
                     super::stop_timer(ctx);
                 }
-                self.woken.push_back(ctx);
+                self.woken.push(ctx);
             }
         }
     }

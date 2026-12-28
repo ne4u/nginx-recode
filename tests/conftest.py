@@ -1,3 +1,5 @@
+import subprocess
+
 import pytest
 
 import lab
@@ -33,3 +35,11 @@ def agent(tmp_path_factory):
     yield start
     for a in made:
         a.stop()
+
+
+@pytest.fixture(scope="session")
+def certificate(tmp_path_factory):
+    d = tmp_path_factory.mktemp("cert")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                    "-subj", "/CN=x", "-keyout", d / "key", "-out", d / "crt"], check=True, capture_output=True)
+    return f"ssl_certificate {d}/crt; ssl_certificate_key {d}/key;"

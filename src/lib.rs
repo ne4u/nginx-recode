@@ -2,19 +2,31 @@
 //!
 //! Two filter modules in one library, because they belong in different places
 //! of the filter chain: images are converted where nginx has its image filter,
-//! and text is compressed next to gzip. The latter passes everything through so far.
+//! and text is compressed next to gzip.
 
 // All that refers to symbols of nginx exists only inside nginx, so the unit
 // tests are built without it.
+#[cfg_attr(test, allow(dead_code))]
+mod accept;
 #[cfg(not(test))]
 mod chain;
-#[cfg(not(test))]
+#[cfg_attr(test, allow(dead_code))]
 mod compress;
+#[cfg(not(test))]
+mod conf;
 mod guard;
+#[cfg(not(test))]
+mod headers;
 #[cfg(all(not(test), feature = "test-hooks"))]
 mod hooks;
 #[cfg(test)]
 mod layout;
+#[cfg_attr(test, allow(dead_code))]
+mod pool;
+#[cfg(not(test))]
+mod variables;
+#[cfg(not(test))]
+mod wake;
 #[cfg_attr(test, allow(dead_code))]
 mod webp;
 

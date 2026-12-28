@@ -40,6 +40,20 @@ recode_layout(ngx_uint_t what)
     case 26: return offsetof(ngx_slab_pool_t, mutex);
     case 27: return offsetof(ngx_slab_pool_t, pfree);
     case 28: return sizeof(ngx_command_t);
+    case 29: return offsetof(ngx_http_headers_in_t, accept_encoding);
+    case 30: return offsetof(ngx_http_headers_out_t, content_encoding);
+    case 31: return sizeof(ngx_hash_t);
+    case 32: return sizeof(ngx_bufs_t);
+    case 33: return sizeof(ngx_open_file_info_t);
+    case 34: return offsetof(ngx_open_file_info_t, size);
+    case 35: return sizeof(ngx_file_t);
+    case 36: return offsetof(ngx_connection_t, write);
+    case 37: return offsetof(ngx_pool_t, chain);
+    case 38: return offsetof(ngx_http_core_main_conf_t, phases);
+    case 39: return offsetof(ngx_http_core_loc_conf_t, open_file_cache);
+    case 40: return offsetof(ngx_http_core_loc_conf_t, gzip_vary);
+    case 41: return offsetof(ngx_http_request_t, header_size);
+    case 42: return offsetof(ngx_connection_t, sent);
     }
 
     return 0;
@@ -60,6 +74,8 @@ recode_request_bit(ngx_http_request_t *r, ngx_uint_t what)
     case 5: return r->gzip_ok;
     case 6: return r->done;
     case 7: return r->buffered == 1;
+    case 8: return r->root_tested;
+    case 9: return r->error_page;
     }
 
     return 0;
@@ -73,6 +89,32 @@ recode_event_bit(ngx_event_t *ev, ngx_uint_t what)
     case 0: return ev->timer_set;
     case 1: return ev->timedout;
     case 2: return ev->posted;
+    }
+
+    return 0;
+}
+
+
+ngx_uint_t
+recode_connection_bit(ngx_connection_t *c, ngx_uint_t what)
+{
+    switch (what) {
+    case 0: return c->buffered == 1;
+    case 1: return c->error;
+    }
+
+    return 0;
+}
+
+
+ngx_uint_t
+recode_open_file_bit(ngx_open_file_info_t *of, ngx_uint_t what)
+{
+    switch (what) {
+    case 0: return of->errors;
+    case 1: return of->events;
+    case 2: return of->is_file;
+    case 3: return of->is_directio;
     }
 
     return 0;
@@ -104,6 +146,7 @@ recode_buf_bit(ngx_buf_t *b, ngx_uint_t what)
     case 4: return b->last_buf;
     case 5: return b->last_in_chain;
     case 6: return b->mmap;
+    case 7: return b->recycled;
     }
 
     return 0;

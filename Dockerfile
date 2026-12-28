@@ -44,7 +44,8 @@ FROM scratch AS module
 COPY --from=build /out/ngx_http_recode_module.so /
 
 FROM angie AS test
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pytest python3-pytest-xdist python3-pil python3-numpy \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3-pytest python3-pytest-xdist python3-pil python3-numpy python3-brotli python3-zstandard \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=check /out /out
 COPY --from=build /out /out

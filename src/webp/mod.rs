@@ -3,12 +3,11 @@
 //! The header of an image is held back, and its body collected. Then a thread
 //! converts it while the request waits, as one whose client is slow: with a bit
 //! in `r->buffered`. The answer, WebP or the original, goes out when nginx asks
-//! for more output, which [`wake`] makes it do.
+//! for more output, which [`crate::wake`] makes it do.
 
-mod accept;
 mod cache;
+mod convert;
 mod memory;
-mod pool;
 #[cfg(not(test))]
 mod worker;
 #[cfg(not(test))]
@@ -19,22 +18,24 @@ pub use filter::*;
 
 #[cfg(not(test))]
 mod filter {
-    use core::ffi::{CStr, c_char, c_void};
-    use core::mem::{offset_of, zeroed};
+    use core::ffi::{c_char, c_void};
+    use core::mem::{self, offset_of, zeroed};
     use core::{ptr, slice};
     use std::sync::Arc;
     use std::time::Duration;
 
     use ngx::ffi::*;
-    use ngx::{ngx_conf_log_error, ngx_log_debug_mask, ngx_log_error};
+    use ngx::{ngx_log_debug_mask, ngx_log_error};
     use recode_image::{Format, Options};
 
     use super::cache::Key;
     use super::memory::Buffer;
     use super::worker::{self, Start};
-    use super::{accept, zone};
+    use super::zone;
     use crate::chain::{Next, guarded};
-    use crate::guard;
+    use crate::conf::*;
+    use crate::headers::{bytes, contains, is, lines};
+    use crate::{accept, guard, variables, wake};
 
     static NEXT: Next = Next::new();
 
@@ -71,32 +72,6 @@ mod filter {
         max_animation_pixels: ngx_int_t,
         timeout: ngx_msec_t,
     }
-
-    const UNSET: ngx_int_t = -1;
-
-    const fn command(name: &'static CStr, kind: usize, slot: Slot, conf: usize, offset: usize) -> ngx_command_t {
-        ngx_command_t {
-            name: ngx_str_t {
-                len: name.count_bytes(),
-                // nginx also wants the zero at its end.
-                data: name.as_ptr().cast_mut().cast(),
-            },
-            type_: kind,
-            set: Some(slot),
-            conf,
-            offset,
-            post: ptr::null_mut(),
-        }
-    }
-
-    type Slot = unsafe extern "C" fn(*mut ngx_conf_t, *mut ngx_command_t, *mut c_void) -> *mut c_char;
-
-    const ANYWHERE: usize = NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF | NGX_HTTP_LIF_CONF;
-    const FLAG: usize = ANYWHERE | NGX_CONF_FLAG;
-    const VALUE: usize = ANYWHERE | NGX_CONF_TAKE1;
-    const GLOBAL: usize = NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1;
-    const MAIN: usize = offset_of!(ngx_http_conf_ctx_t, main_conf);
-    const LOC: usize = offset_of!(ngx_http_conf_ctx_t, loc_conf);
 
     static mut COMMANDS: [ngx_command_t; 14] = [
         command(c"webp", FLAG, ngx_conf_set_flag_slot, LOC, offset_of!(LocConf, on)),
@@ -188,7 +163,7 @@ mod filter {
     ];
 
     static MODULE_CTX: ngx_http_module_t = ngx_http_module_t {
-        preconfiguration: Some(add_variable),
+        preconfiguration: Some(add_variables),
         postconfiguration: Some(init),
         create_main_conf: Some(create_main),
         init_main_conf: Some(init_main),
@@ -314,30 +289,6 @@ mod filter {
         ptr::null_mut()
     }
 
-    fn set_default<T: PartialEq>(value: &mut T, unset: T, default: T) {
-        if *value == unset {
-            *value = default;
-        }
-    }
-
-    fn merge<T: PartialEq + Copy>(value: &mut T, parent: T, unset: T, default: T) {
-        set_default(value, unset, parent);
-        set_default(value, unset, default);
-    }
-
-    /// What nginx's NGX_CONF_ERROR is.
-    fn conf_error() -> *mut c_char {
-        ptr::without_provenance_mut(usize::MAX)
-    }
-
-    fn in_range(cf: *mut ngx_conf_t, name: &str, value: ngx_int_t, least: ngx_int_t, most: ngx_int_t) -> bool {
-        let ok = (least..=most).contains(&value);
-        if !ok {
-            ngx_conf_log_error!(NGX_LOG_EMERG, cf, "\"{name}\" must be between {least} and {most}");
-        }
-        ok
-    }
-
     unsafe extern "C" fn init(cf: *mut ngx_conf_t) -> ngx_int_t {
         guard::install();
         unsafe {
@@ -396,39 +347,22 @@ mod filter {
         let _ = guard::guard(|| unsafe { worker::exit() });
     }
 
-    // ---------------------------------------------------- $webp_status
+    // ---------------------------------------------------- variables
 
-    unsafe extern "C" fn add_variable(cf: *mut ngx_conf_t) -> ngx_int_t {
-        const NAME: &[u8] = b"webp_status";
-        unsafe {
-            let mut name = ngx_str_t {
-                len: NAME.len(),
-                data: NAME.as_ptr().cast_mut(),
-            };
-            let Some(var) = ngx_http_add_variable(cf, &mut name, NGX_HTTP_VAR_NOCACHEABLE as ngx_uint_t).as_mut()
-            else {
-                return ERROR;
-            };
-            var.get_handler = Some(status_variable);
-        }
-        OK
+    unsafe extern "C" fn add_variables(cf: *mut ngx_conf_t) -> ngx_int_t {
+        unsafe { variables::add(cf, &["webp_status", "webp_saved"], variable) }
     }
 
-    unsafe extern "C" fn status_variable(
-        r: *mut ngx_http_request_t,
-        v: *mut ngx_variable_value_t,
-        _data: usize,
-    ) -> ngx_int_t {
+    unsafe extern "C" fn variable(r: *mut ngx_http_request_t, v: *mut ngx_variable_value_t, which: usize) -> ngx_int_t {
         unsafe {
-            let status = ctx_of((*r).main).as_ref().map_or("", |ctx| ctx.status);
-            let v = &mut *v;
-            v.set_valid(1);
-            v.set_no_cacheable(0);
-            v.set_not_found(status.is_empty().into());
-            v.set_len(status.len() as _);
-            v.data = status.as_ptr().cast_mut();
+            let ctx = ctx_of((*r).main).as_ref();
+            if which == 0 {
+                let status = ctx.map(|ctx| ctx.status).filter(|s| !s.is_empty());
+                return variables::answer(r, v, status);
+            }
+            let saved = ctx.and_then(|ctx| ctx.saved).map(|n| n.to_string());
+            variables::answer(r, v, saved.as_deref())
         }
-        OK
     }
 
     // ---------------------------------------------------- a request
@@ -464,6 +398,8 @@ mod filter {
         /// What is being sent.
         webp: Option<Arc<Buffer>>,
         pub status: &'static str,
+        /// How much shorter the WebP is that went out.
+        saved: Option<usize>,
     }
 
     unsafe fn ctx_of(r: *mut ngx_http_request_t) -> *mut Ctx {
@@ -477,41 +413,6 @@ mod filter {
     /// How much a worker may hold.
     unsafe fn memory_limit(r: *mut ngx_http_request_t) -> usize {
         unsafe { (*(*(*r).main_conf.add(ctx_index())).cast::<MainConf>()).memory }
-    }
-
-    unsafe fn bytes<'a>(s: ngx_str_t) -> &'a [u8] {
-        if s.len == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(s.data, s.len) }
-        }
-    }
-
-    /// The lines of a list of headers.
-    unsafe fn lines<'a>(list: *mut ngx_list_t) -> impl Iterator<Item = &'a mut ngx_table_elt_t> {
-        let mut part = unsafe { &raw mut (*list).part };
-        let mut i = 0;
-        core::iter::from_fn(move || unsafe {
-            while !part.is_null() && i >= (*part).nelts {
-                part = (*part).next;
-                i = 0;
-            }
-            let line = part.as_mut()?.elts.cast::<ngx_table_elt_t>().add(i);
-            i += 1;
-            Some(&mut *line)
-        })
-        // Those without a hash were removed.
-        .filter(|line| line.hash != 0)
-    }
-
-    unsafe fn is(line: &ngx_table_elt_t, name: &str) -> bool {
-        unsafe { bytes(line.key) }.eq_ignore_ascii_case(name.as_bytes())
-    }
-
-    fn contains(value: &[u8], word: &[u8]) -> bool {
-        value
-            .split(|&c| c == b',')
-            .any(|v| v.trim_ascii().eq_ignore_ascii_case(word))
     }
 
     /// What is an image to convert, by what the server says of it. Whether the
@@ -595,6 +496,7 @@ mod filter {
                 timer: zeroed(),
                 webp: None,
                 status: "",
+                saved: None,
             }));
             let cleanup = ngx_pool_cleanup_add((*r).pool, 0);
             if cleanup.is_null() {
@@ -844,20 +746,13 @@ mod filter {
         }
     }
 
-    /// Makes nginx ask for output. `ctx` may be gone after that.
+    /// `ctx` may be gone after that.
     ///
     /// # Safety
     ///
-    /// Only from an event, not from inside a filter.
+    /// As for [`wake::resume`].
     pub unsafe fn wake(ctx: *mut Ctx) {
-        unsafe {
-            let r = (*ctx).r;
-            let connection = (*r).connection;
-            if let Some(handler) = (*r).write_event_handler {
-                handler(r);
-            }
-            ngx_http_run_posted_requests(connection);
-        }
+        unsafe { wake::resume((*ctx).r) }
     }
 
     /// Sends the header, the WebP or what there is of the original, and `rest`.
@@ -874,7 +769,8 @@ mod filter {
             let body: &[u8] = match answer {
                 Answer::Webp(webp) => {
                     set_headers(r, webp.len());
-                    (*ctx).image = Arc::default();
+                    let image = mem::take(&mut (*ctx).image);
+                    (*ctx).saved = Some(image.len().saturating_sub(webp.len()));
                     (*ctx).webp.insert(webp)
                 }
                 Answer::Original => &(*ctx).image,

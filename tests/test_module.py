@@ -1,5 +1,5 @@
-"""The module in coreX's Angie: it loads, sits where it should, changes nothing
-yet, and survives a panic."""
+"""The module in coreX's Angie: it loads, sits where it should, changes nothing that
+it is not asked to, and survives a panic."""
 import json
 import os
 import re
@@ -54,7 +54,7 @@ SERVER = """
     location /unbuffered/ {{ proxy_pass http://127.0.0.1:{port}; proxy_http_version 1.1; proxy_buffering off; }}
     location /cached/ {{ proxy_pass http://127.0.0.1:{port}; proxy_cache c; proxy_cache_valid 1h;
                          add_header X-Cache $upstream_cache_status; }}
-    location /text/ {{ alias {www}/; gzip on; gzip_types *; brotli on; brotli_types *; zstd on; zstd_types *; }}
+    location /text/ {{ alias {www}/; gzip on; gzip_types *; }}
 """
 REQUESTS = {
     "empty": ["/empty.txt"],
@@ -70,8 +70,6 @@ REQUESTS = {
     "proxied, chunked": ["/proxied/chunked"],
     "unbuffered, chunked": ["/unbuffered/chunked"],
     "gzip": ["/text/large.txt", "-H", "Accept-Encoding: gzip"],
-    "brotli": ["/text/large.txt", "-H", "Accept-Encoding: br"],
-    "zstd": ["/text/large.txt", "-H", "Accept-Encoding: zstd"],
 }
 
 

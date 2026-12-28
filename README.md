@@ -4,8 +4,9 @@ Response filters for Angie and nginx, in Rust: zstd and brotli in one filter, an
 JPEG, PNG and GIF images as WebP. Made for the Angie image of
 [corex-plat](https://github.com/ne4u/corex-plat).
 
-**State:** images are converted, animations included. Text is not compressed yet:
-that filter passes everything through. Tested on ARM and on Intel/AMD.
+**State:** images are converted, animations included. Text is compressed, and files
+that were compressed before are served. The images were tested on ARM and on
+Intel/AMD, zstd and brotli so far on ARM only.
 
 ## Images as WebP
 
@@ -62,7 +63,7 @@ cannot be converted, and for ten minutes what took too long.
 `$webp_status` is for logs: `CONVERTED`, `SHARED` (waited for the conversion of
 another request), `HIT` (from the cache), `SKIPPED` (cannot be converted, or is no
 smaller), `TIMEOUT`, `BUSY` (no room in the queue or the memory). Empty for what
-is not an image, or not for WebP.
+is not an image, or not for WebP. For `$webp_saved` see [What it saves](#what-it-saves).
 
 ### What is left alone
 
@@ -75,6 +76,78 @@ everything that is not a complete `200` to a `GET` without `Range`, that has a
 
 Color profiles go along. JPEG images are turned upright, all other metadata is
 dropped.
+
+## zstd and brotli
+
+```nginx
+zstd on;
+zstd_comp_level 3;
+zstd_types text/css application/javascript application/json;
+brotli on;
+brotli_types text/css application/javascript application/json;
+```
+
+The client's weights in `Accept-Encoding` decide, and zstd if it likes both the
+same. Who takes neither gets what `gzip` makes of it. As with gzip, this is for
+responses `200`, `207`, `403` and `404` without a `Content-Encoding`. `gzip_vary on`
+adds `Vary: Accept-Encoding` here, too. `gzip_proxied`, `gzip_disable` and
+`gzip_http_version` are for gzip only.
+
+The directives are those of [zstd-nginx-module](https://github.com/tokers/zstd-nginx-module)
+and [ngx_brotli](https://github.com/google/ngx_brotli), with the same defaults, so
+a configuration for those keeps working. `zstd_window` is new, and there is no
+`zstd_dict_file`. **Do not load those modules as well:** the one that is loaded first
+gets the directives, and the others do nothing.
+
+| Directive | Default | |
+| --- | --- | --- |
+| `zstd on\|off`, `brotli on\|off` | `off` | |
+| `zstd_comp_level number` | `1` | up to 22; negative ones are faster and larger |
+| `brotli_comp_level 0–11` | `6` | |
+| `zstd_window size` | `1m` | 1k to 8m. More than 1m hardly helps, and takes memory |
+| `brotli_window size` | `512k` | 1k to 16m |
+| `zstd_types`, `brotli_types` | `text/html` | which is always one of them. `*` for all |
+| `zstd_min_length`, `brotli_min_length` | `20` | by `Content-Length`, if there is one |
+| `zstd_buffers`, `brotli_buffers` | `8 16k` | number and size, for what the client has not taken yet |
+| `zstd_static`, `brotli_static` | `off` | see below |
+| `compress_threads number` | `2` | per worker, in `http` only. `0`: no threads |
+
+What takes longer than half a millisecond runs on threads, so other requests of the
+worker do not wait for it. If those have more than 0.1 s of work each waiting, new
+responses are compressed at zstd level 3 or brotli level 4 at most, until that is
+done. So a high level cannot stop a server; it only gets less use under load.
+
+A response in progress takes about 1 to 2.5 MB of memory at low levels, up to 17 MB
+with zstd 19, and 37 MB with brotli 9. Small ones take far less.
+
+`$compress_ratio`, `$compress_in` and `$compress_out` are for logs: `4.31`, and the
+bytes before and after. Empty for what this module did not compress.
+
+### Compressed before
+
+With `zstd_static on` or `brotli_static on`, a request for the file `page.html` gets
+`page.html.zst` or `page.html.br`, if there is one and the client takes it. With
+`always`, it gets that whatever the client says. This works like nginx's
+`gzip_static`, with `Range`, `ETag` and `open_file_cache`. Keeping both files up to
+date is up to whoever makes them.
+
+## What it saves
+
+`$compress_saved` and `$webp_saved` are the bytes that a response got smaller by, and
+`$gzip_saved` is the same for nginx's own gzip. They are empty for what was not made
+smaller here, such as files that were compressed before, and never below 0. Angie can
+add them up, by any name:
+
+```nginx
+metric_zone  saved:1m  gauge;                       # in http
+metric  saved  shop.zstd_brotli=$compress_saved;    # in a location
+metric  saved  shop.gzip=$gzip_saved;
+metric  saved  shop.webp=$webp_saved;
+```
+
+`/status/http/metric_zones/saved/metrics` of its API then has the sums. They survive a
+reload, but not a restart. A location with a `metric` of its own does not inherit those
+from above.
 
 ## Build and test
 
@@ -102,11 +175,18 @@ Angie only loads a module that was built for its exact version.
 | `src/lib.rs` | what `load_module` reads, with the order of the filters |
 | `src/chain.rs` | our place in nginx's filter chain |
 | `src/guard.rs` | keeps a panic from ending the worker |
+| `src/conf.rs`, `variables.rs`, `headers.rs` | shorter ways to write directives and variables, and to read headers |
+| `src/pool.rs` | the threads. Knows nothing of nginx |
+| `src/wake.rs` | how a thread tells nginx that it is done, and how a request goes on |
+| `src/accept.rs` | what a client takes. Knows nothing of nginx |
 | `src/webp/mod.rs` | the filter for images: directives, and the way of a request |
 | `src/webp/worker.rs` | what is being converted in a worker, and who waits for it |
-| `src/webp/pool.rs`, `cache.rs`, `memory.rs`, `accept.rs` | threads, shared cache, held images, `Accept`. They know nothing of nginx |
+| `src/webp/convert.rs`, `cache.rs`, `memory.rs` | what a thread does, shared cache, held images. They know nothing of nginx |
 | `src/webp/zone.rs` | the shared memory of the cache |
-| `src/compress.rs` | the filter for text, still empty |
+| `src/compress/mod.rs` | the filter for text: directives, and the way of a response |
+| `src/compress/worker.rs` | which responses have a piece at a thread |
+| `src/compress/encoder.rs` | zstd and brotli, and what they cost. Knows nothing of nginx |
+| `src/compress/files.rs` | files that were compressed before |
 | `image/` | the images themselves, a crate without nginx |
 | `image/fuzz/` | feeds it damaged files, with `scripts/fuzz.sh` |
 | `src/layout.rs`, `layout.c` | whether Rust and C agree on nginx's structures |
@@ -117,12 +197,15 @@ Angie only loads a module that was built for its exact version.
 
 **Whatever can panic runs in `chain::guarded`.** A panic must not cross into C, or
 Rust ends the worker with all its connections. After one, the response goes on as
-if we had not been there. This is why `panic = "unwind"` has to stay in
-`Cargo.toml`.
+if we had not been there. Only a response that is partly compressed already cannot:
+it breaks off, so that nobody takes it for complete. This is why `panic = "unwind"`
+has to stay in `Cargo.toml`.
 
-**nginx's structures belong to its one thread.** The threads that convert get an
-image and give back a result, and never see a request. A request that waits may end
-at any moment: `drop_ctx` then takes it off all lists.
+**nginx's structures belong to its one thread.** The threads get an image or a copy
+of some text and give back a result, and never see a request. A request that waits
+may end at any moment: `drop_ctx` or `drop_response` then takes it off all lists, by its address and not
+by what it says about itself. A result for one that is gone would end up in the
+memory of another response.
 
 **No borrow of the worker's state while a request is woken.** Waking one can end
 others, and those change the same state.
@@ -144,5 +227,8 @@ use, modify, and self-host; selling the software or a hosted or managed service 
 on it requires a commercial license. See `LICENSE`.
 
 A built module contains [libwebp](https://chromium.googlesource.com/webm/libwebp)
-(BSD-3-Clause, Copyright 2010, Google Inc.) and Rust crates under MIT, Apache-2.0,
-Zlib or similar licenses. `cargo metadata` lists them.
+(BSD-3-Clause, Copyright 2010, Google Inc.),
+[zstd](https://github.com/facebook/zstd) (BSD-3-Clause, Copyright Meta Platforms,
+Inc. and affiliates), [brotli](https://github.com/google/brotli) (MIT, Copyright 2009,
+2010, 2013-2016 by the Brotli Authors) and Rust crates under MIT, Apache-2.0, Zlib or
+similar licenses. `cargo metadata` lists them.

@@ -15,12 +15,15 @@ crate-type = ["cdylib"]
 
 [dependencies]
 blake3 = "1.8"
+brotlic-sys = "0.2.5"
 libc = "0.2"
 recode-image = { path = "image" }
 # From git until a release can build against Angie (nginx/ngx-rust#349).
 ngx = { git = "https://github.com/nginx/ngx-rust", rev = "ebbcd514ee7a336fa4b622232170d8a16763a9ca", default-features = false, features = ["std"] }
 # Only a direct dependency hands its DEP_NGINX_* metadata to build.rs.
 nginx-sys = { git = "https://github.com/nginx/ngx-rust", rev = "ebbcd514ee7a336fa4b622232170d8a16763a9ca" }
+
+zstd-sys = { version = "2.2.1", default-features = false }
 
 [build-dependencies]
 cc = "1.2"

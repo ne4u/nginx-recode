@@ -267,5 +267,5 @@ def test_timeout(recode, kind):
             said, _ = recode.ask("convert", data, timeout=timeout, **options)
             over = time.monotonic() - start - timeout / 1000
             assert said == "stopped" or said.startswith("ok"), said
-            # libwebp packs the transparency in one go
-            assert over < (4 if "transparent" in kind else 1.5), (timeout, options, over)
+            # libwebp packs the transparency in one go: 4.3 s on GitHub's Intel/AMD machines
+            assert over < (8 if "transparent" in kind else 1.5), (timeout, options, over)
