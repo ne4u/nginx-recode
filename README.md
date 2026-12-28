@@ -136,3 +136,13 @@ copy → xngin → headers → sub → … → recode webp → … → recode co
 
 So agents behind xngin see the body as the server sent it, and nothing is
 compressed before it has been converted.
+
+## License
+
+Apache-2.0 with the [Commons Clause](https://commonsclause.com/) restriction: free to
+use, modify, and self-host; selling the software or a hosted or managed service built
+on it requires a commercial license. See `LICENSE`.
+
+A built module contains [libwebp](https://chromium.googlesource.com/webm/libwebp)
+(BSD-3-Clause, Copyright 2010, Google Inc.) and Rust crates under MIT, Apache-2.0,
+Zlib or similar licenses. `cargo metadata` lists them.
