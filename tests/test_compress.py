@@ -573,6 +573,24 @@ def test_too_much_at_once(site):
     assert max(sizes) > min(sizes) * 1.05
 
 
+def test_the_first_piece_counts(site):
+    """for those that come right after it, before a thread has done anything"""
+    s = site(conf="brotli_comp_level 11; output_buffers 1 1m;", http="compress_threads 1;", workers=1)
+    body = page(1_000_000)
+    s.file("i.html", body)
+    both = [Client(s.port) for _ in range(2)]
+    for c in both:
+        assert s.get("/quick", client=c).body == b"quick"
+    # nginx gets both requests at once
+    worker, = s.s.workers()
+    os.kill(worker, signal.SIGSTOP)
+    for c in both:
+        s.ask("/files/i.html", "br", client=c)
+    os.kill(worker, signal.SIGCONT)
+    assert [unpack(c.recv()) == body for c in both] == [True, True]
+    assert s.said("to a thread") and s.said("threads are busy") == 1
+
+
 def test_client_leaves(site):
     """while a thread has its response, or that waits for one"""
     s = site(conf="brotli_comp_level 11;", http="compress_threads 1;", workers=1)

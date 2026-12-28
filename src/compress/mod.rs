@@ -47,7 +47,7 @@ mod filter {
     /// What may take longer than this is for a thread, in nanoseconds. To hand
     /// it over and back costs a tenth of that at most.
     const LONG: u64 = 500_000;
-    /// How much of a response a thread gets at once.
+    /// How much of a response a thread compresses at once.
     const PIECE: usize = 256 << 10;
     /// How much to wait for, to learn the length of a response that does not
     /// tell it. The encoders would hold that much, too.
@@ -990,7 +990,7 @@ mod filter {
                 // As long as an expensive encoder would only collect it, too:
                 // to set that up takes long, and its level is final.
                 let enough = if !ctx.here && settings.cost(settings.block()) > LONG {
-                    settings.block()
+                    settings.needs(settings.block())
                 } else if ctx.len.is_none() {
                     GATHER
                 } else {
@@ -1033,8 +1033,11 @@ mod filter {
             }
 
             let mut input = core::mem::take(&mut ctx.first);
-            input.reserve(len.min(PIECE.saturating_sub(input.len())));
-            then = collect(ctx, &mut input, PIECE);
+            // With less, a thread would only collect a block of that size. That costs
+            // nothing, and others would take it for idle.
+            let most = settings.needs(PIECE);
+            input.reserve(len.min(most.saturating_sub(input.len())));
+            then = collect(ctx, &mut input, most);
             #[cfg(feature = "test-hooks")]
             let panic = crate::hooks::asked(ctx.r, "compress-thread");
             #[cfg(not(feature = "test-hooks"))]

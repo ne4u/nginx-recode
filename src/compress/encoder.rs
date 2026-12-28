@@ -64,15 +64,17 @@ impl Settings {
         }
     }
 
+    /// How much input makes an encoder compress `len` bytes, which are whole
+    /// blocks: brotli keeps a full one until it has seen that more follows.
+    pub fn needs(&self, len: usize) -> usize {
+        len + usize::from(self.algorithm == Algorithm::Brotli)
+    }
+
     /// How much gets compressed at once when an encoder that has collected
     /// `held` bytes gets `len` more.
     pub fn work(&self, held: usize, len: usize, then: Then) -> usize {
         match then {
-            Then::GoOn => {
-                // brotli keeps a full block until it has seen that more follows.
-                let kept = usize::from(self.algorithm == Algorithm::Brotli);
-                (held + len).saturating_sub(kept) / self.block() * self.block()
-            }
+            Then::GoOn => (held + len).saturating_sub(self.needs(0)) / self.block() * self.block(),
             _ => held + len,
         }
     }
@@ -640,6 +642,17 @@ mod tests {
                 idle * 20 < busy,
                 "{s:?}: {idle} ns for {idle_bytes}, {busy} ns for {busy_bytes}"
             );
+        }
+    }
+
+    /// What a thread gets is work, and not only collected there.
+    #[test]
+    fn needs_no_more_than_that() {
+        for s in all() {
+            for len in [s.block(), 256 << 10] {
+                assert_eq!(s.work(0, s.needs(len), Then::GoOn), len, "{s:?}");
+                assert_eq!(s.work(0, s.needs(len) - 1, Then::GoOn), len - s.block(), "{s:?}");
+            }
         }
     }
 
