@@ -351,7 +351,8 @@ def test_same_image_is_converted_once(site, cache):
 
 def test_bytes_saved(site):
     """also when the WebP was there already, and not for what goes out as it came"""
-    s = site(http="log_format s '$uri|$webp_saved'; access_log __ROOT__/saved.log s;")
+    # two would write the log in any order: a response is logged after it is sent
+    s = site(http="log_format s '$uri|$webp_saved'; access_log __ROOT__/saved.log s;", workers=1)
     image, small = save(photo(picture())), save(picture(), "PNG")[:200]
     s.page("/i", image)
     s.page("/damaged", small)
