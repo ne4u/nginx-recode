@@ -8,6 +8,42 @@ JPEG, PNG and GIF images as WebP. Made for the Angie image of
 that were compressed before are served. The images were tested on ARM and on
 Intel/AMD, zstd and brotli so far on ARM only.
 
+## Compared with the modules it replaces
+
+One module does the work of nginx's `image_filter` (for WebP),
+[ngx_brotli](https://github.com/google/ngx_brotli) and
+[zstd-nginx-module](https://github.com/tokers/zstd-nginx-module). The files are of
+practically the same size, and the server stays responsive under heavy work: one
+large image or page no longer holds up everyone else. At light settings, such as
+zstd 1 to 3, there is little difference.
+
+| | Old modules | nginx-recode |
+| --- | --- | --- |
+| **Wait of other requests**, slowest 1% | | |
+| while photos of 3.5 MB are converted | 513 ms | 0.7 ms |
+| while pages of 1 MB get brotli 6, the default | 23 ms | 0.5 ms |
+| while pages of 1 MB get zstd 9 | 14 ms | 0.15 ms |
+| **The same photo again**, a JPEG of 3.5 MB | 530 ms, converted each time | 2.7 ms, from the cache |
+| **Memory that one connection can take**, 128 requests for 2 MB, nothing read | | |
+| brotli 6 | 615 MB | 142 MB |
+| brotli 9 | 4,501 MB | 188 MB |
+| zstd 19 | worker killed at the test's limit of 6 GB | 178 MB |
+
+- **Processor time:** 13 to 16% less for a conversion to WebP, with files of the same
+  size. 12 to 17% less for pages of 60 and 600 kB with brotli 6 and zstd 1 to 3, with
+  sizes within 1%.
+- **GIF images work**, animations included. `image_filter` answers them with a 415.
+- **Damaged images go out unchanged.** `image_filter` converts a JPEG that was cut off.
+- **`Accept` is looked at.** `image_filter` sends WebP to every client.
+- **Not better:** with zstd 1 and 3, other requests wait about as long as before, and
+  zstd 1 takes about as much memory. A page of 5 kB takes about 10% more processor
+  time at some levels, which is 0.003 to 0.012 ms.
+
+Measured in December 2026 with made-up pages and photos, in Angie 1.12.6 with one
+worker, on an ARM Mac. Other machines give other figures. The old modules used
+Debian's compression libraries and this one has its own, which may explain a part of
+the processor time.
+
 ## Images as WebP
 
 ```nginx
