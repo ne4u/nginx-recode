@@ -192,8 +192,8 @@ def test_all_sizes_from_everywhere(site, encoding, n):
                 assert r.headers["Content-Encoding"] == encoding, (size, how, at)
                 assert unpack(r) == body, (size, how, at)
         assert unpack(s.get("/files/i.html")) == body, size
-    # what takes long, and only that
-    assert bool(s.said("to a thread")) == (n > 5)
+    # what takes long, and only that: with brotli 4, the end of a large one
+    assert bool(s.said("to a thread")) == (n > 5 or (encoding, n) == ("br", 4))
 
 
 @pytest.mark.parametrize("extra", ["sendfile on; tcp_nopush on;", "aio threads; sendfile on;", "output_buffers 1 1k;",
@@ -521,6 +521,22 @@ def test_other_traffic_does_not_wait(site, conf):
     print(f"4 responses {end:.2f} s, other requests: median {1000 * times[len(times) // 2]:.2f} ms, "
           f"99% {1000 * times[len(times) * 99 // 100]:.2f} ms, worst {1000 * times[-1]:.1f} ms of {len(times)}")
     assert took == [True] * 4 and len(times) > 50 and times[len(times) * 99 // 100] < 0.02
+
+
+@pytest.mark.parametrize("conf", ["zstd on; brotli off;", "zstd off; brotli_comp_level 1;"])
+def test_many_small_parts(site, conf):
+    """sub_filter cuts a page into tens of thousands of buffers. Each of them must be looked at once only."""
+    s = site(server=f"""output_buffers 2 256k; sub_filter a bb; sub_filter_once off;
+        location /parts/ {{ alias __ROOT__/www/files/; {conf} }}
+        location /as-it-is/ {{ alias __ROOT__/www/files/; zstd off; brotli off; gzip off; }}""")
+    s.file("i.html", b"axxxxxxx" * 50_000)
+    took = {}
+    for uri in "/as-it-is/i.html", "/parts/i.html":
+        start = time.monotonic()
+        r = s.get(uri)
+        took[uri] = time.monotonic() - start
+    assert unpack(r) == b"bbxxxxxxx" * 50_000
+    assert took["/parts/i.html"] < 4 * took["/as-it-is/i.html"] + 0.2, took
 
 
 def test_without_threads(site):

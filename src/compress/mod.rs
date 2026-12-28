@@ -498,6 +498,10 @@ mod filter {
         dirty: bool,
         /// How much of it is only collected, in `first` or by the encoder.
         held: usize,
+        /// How many of the next buffers are for the encoder that is here.
+        near: usize,
+        /// How much the encoder has compressed since the last flush.
+        put_off: usize,
         /// No threads for this one.
         here: bool,
 
@@ -661,6 +665,8 @@ mod filter {
                 amid: false,
                 dirty: false,
                 held: 0,
+                near: 0,
+                put_off: 0,
                 here: !worker::is_there(),
                 packed: Vec::new(),
                 packed_at: 0,
@@ -854,7 +860,7 @@ mod filter {
                     continue;
                 }
                 let Some(link) = ctx.input.as_mut() else { return Ok(()) };
-                if !ctx.amid && hand_over(ctx)? {
+                if !ctx.amid && ctx.near == 0 && hand_over(ctx)? {
                     continue;
                 }
 
@@ -886,7 +892,7 @@ mod filter {
                 take(ctx, b, data.len() - rest.len());
                 ctx.amid = !all;
                 if all {
-                    ctx.held -= ctx.settings.work(ctx.held, 0, then);
+                    worked(ctx, then);
                     pop(ctx);
                 }
                 filled(ctx, n)?;
@@ -924,11 +930,21 @@ mod filter {
         }
     }
 
+    /// The encoder has got all that was held, and `then`. Returns how much of it
+    /// that made it compress.
+    fn worked(ctx: &mut Ctx, then: Then) -> usize {
+        let work = ctx.settings.work(ctx.held, 0, then);
+        ctx.held -= work;
+        ctx.put_off = if then == Then::GoOn { ctx.put_off + work } else { 0 };
+        work
+    }
+
     /// The first buffer of the input is done with.
     unsafe fn pop(ctx: &mut Ctx) {
         unsafe {
             let link = ctx.input;
             ctx.input = (*link).next;
+            ctx.near = ctx.near.saturating_sub(1);
             free_link(ctx, link);
         }
     }
@@ -945,7 +961,7 @@ mod filter {
     /// long. False: the input is for the encoder that is here.
     unsafe fn hand_over(ctx: &mut Ctx) -> Result<bool, &'static str> {
         unsafe {
-            let (mut len, mut then) = (0, Then::GoOn);
+            let (mut len, mut then, mut links) = (0, Then::GoOn, 0);
             let mut at = ctx.input;
             while then == Then::GoOn
                 && let Some(link) = at.as_ref()
@@ -953,6 +969,7 @@ mod filter {
                 len += in_memory(&*link.buf).len();
                 then = then_of(&*link.buf);
                 at = link.next;
+                links += 1;
             }
 
             let settings = ctx.settings;
@@ -975,7 +992,8 @@ mod filter {
                 }
             }
 
-            let mut long = !ctx.here && settings.cost(settings.work(ctx.held, len, then)) > LONG;
+            let work = settings.work(ctx.held, len, then);
+            let mut long = !ctx.here && settings.cost_of_next(work, ctx.put_off) > LONG;
             if long && ctx.encoder.is_none() && worker::is_busy() {
                 debug(ctx, "threads are busy");
                 ctx.settings = settings.cheap();
@@ -983,6 +1001,8 @@ mod filter {
                 long = false;
             }
             if !long && ctx.first.is_empty() {
+                // All of them, or this would look at each again for each.
+                ctx.near = links;
                 return Ok(false);
             }
 
@@ -996,8 +1016,8 @@ mod filter {
             let panic = crate::hooks::asked(ctx.r, "compress-thread");
             #[cfg(not(feature = "test-hooks"))]
             let panic = false;
-            let work = ctx.settings.work(ctx.held, 0, then);
-            ctx.held -= work;
+            let put_off = ctx.put_off;
+            let work = worked(ctx, then);
             let mut piece = Piece {
                 encoder: ctx.encoder.take(),
                 settings: ctx.settings,
@@ -1008,7 +1028,7 @@ mod filter {
             };
             ctx.then = then;
             if long {
-                match worker::submit(ctx, piece, ctx.settings.cost(work)) {
+                match worker::submit(ctx, piece, ctx.settings.cost_of_next(work, put_off)) {
                     Ok(()) => {
                         ctx.state = State::Away;
                         debug(ctx, "to a thread");

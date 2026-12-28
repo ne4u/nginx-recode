@@ -42,7 +42,7 @@ impl Settings {
             (Algorithm::Zstd, _) => self.window.min(17),
             (Algorithm::Brotli, ..=1) => 0,
             (Algorithm::Brotli, 2..=3) => 14,
-            (Algorithm::Brotli, 4..=9) => 16,
+            (Algorithm::Brotli, 4..=8) => 16,
             (Algorithm::Brotli, _) => self.window.clamp(16, 18),
         }
     }
@@ -73,6 +73,17 @@ impl Settings {
         };
         let at = usize::try_from(self.level - first).unwrap_or(0).min(table.len() - 1);
         len as u64 * table[at] / 1024
+    }
+
+    /// The same for the next `work` bytes of a response. From level 4 on, brotli
+    /// puts a part of its work off until it has up to 1 MB, or must give all that
+    /// it has got. `put_off` is how much it has compressed since then.
+    pub fn cost_of_next(&self, work: usize, put_off: usize) -> u64 {
+        let late = match self.algorithm {
+            Algorithm::Brotli if self.level >= 4 && work != 0 => self.cost(put_off) / 4,
+            _ => 0,
+        };
+        self.cost(work) + late
     }
 
     /// The same, but fast enough for any amount.
@@ -524,6 +535,44 @@ mod tests {
                 idle * 20 < busy,
                 "{s:?}: {idle} ns for {idle_bytes}, {busy} ns for {busy_bytes}"
             );
+        }
+    }
+
+    /// Nothing may be guessed as short that is long: the last piece of a response
+    /// can have the work of all that came before it.
+    #[test]
+    fn what_is_put_off() {
+        let data = text(1_000_000);
+        for (level, len) in [(4, 600_000), (5, 150_000), (6, 600_000), (6, data.len()), (9, 600_000)] {
+            let s = Settings {
+                algorithm: Algorithm::Brotli,
+                level,
+                window: 19,
+            };
+            let chunks = len.div_ceil(32 << 10);
+            let mut steps = vec![(f64::MAX, 0.); chunks];
+            // The best of some, as other tests want the processor, too.
+            for _ in 0..4 {
+                let (mut e, mut held, mut put_off) = (Encoder::new(&s, Some(len as u64)).unwrap(), 0, 0);
+                for (piece, step) in data[..len].chunks(32 << 10).zip(&mut steps) {
+                    let last = piece.as_ptr_range().end == data[..len].as_ptr_range().end;
+                    let then = if last { Then::End } else { Then::GoOn };
+                    let work = s.work(held, piece.len(), then);
+                    let start = std::time::Instant::now();
+                    e.whole_step(piece, then, &mut Vec::new()).unwrap();
+                    step.0 = start.elapsed().as_secs_f64().min(step.0);
+                    step.1 = s.cost_of_next(work, put_off) as f64;
+                    (held, put_off) = (held + piece.len() - work, put_off + work);
+                }
+            }
+            let (took, guess) = steps.iter().fold((0., 0.), |(t, g), s| (t + s.0, g + s.1));
+            for (i, step) in steps.iter().enumerate() {
+                let (took, guess) = (step.0 / took, step.1 / guess);
+                assert!(
+                    took < 4. * guess + 0.05,
+                    "{s:?} {len}, step {i} of {chunks}: {took:.3}, not {guess:.3}"
+                );
+            }
         }
     }
 
