@@ -652,11 +652,11 @@ mod filter {
                 _ if zstd >= brotli => (Algorithm::Zstd, &conf.zstd),
                 _ => (Algorithm::Brotli, &conf.brotli),
             };
-            Some(Settings {
+            Some(Settings::new(
                 algorithm,
-                level: half.level as i32,
-                window: half.window.trailing_zeros(),
-            })
+                half.level as i32,
+                half.window.trailing_zeros(),
+            ))
         }
     }
 
@@ -1005,14 +1005,13 @@ mod filter {
                 }
             }
 
+            if ctx.encoder.is_none() && then == Then::End {
+                // Also for the encoder, which may get this in more than one piece.
+                ctx.len = Some((ctx.held + len) as u64);
+            }
             if ctx.encoder.is_none() && ctx.share.is_none() {
                 // This is the last moment: its level and window are final.
-                let whole = if then == Then::End {
-                    Some((ctx.held + len) as u64)
-                } else {
-                    ctx.len
-                };
-                ctx.share = Share::of(memory_limit(ctx.r), settings.memory(whole));
+                ctx.share = Share::of(memory_limit(ctx.r), settings.memory(ctx.len));
                 if ctx.share.is_none() {
                     debug(ctx, "no memory for more");
                     ctx.settings = settings.small();
@@ -1036,9 +1035,6 @@ mod filter {
             let mut input = core::mem::take(&mut ctx.first);
             input.reserve(len.min(PIECE.saturating_sub(input.len())));
             then = collect(ctx, &mut input, PIECE);
-            if then == Then::End && ctx.encoder.is_none() {
-                ctx.len = Some(input.len() as u64);
-            }
             #[cfg(feature = "test-hooks")]
             let panic = crate::hooks::asked(ctx.r, "compress-thread");
             #[cfg(not(feature = "test-hooks"))]

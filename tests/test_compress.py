@@ -540,6 +540,16 @@ def test_many_small_parts(site, conf):
     assert took["/parts/i.html"] < 4 * took["/as-it-is/i.html"] + 0.2, took
 
 
+@pytest.mark.parametrize("size,level", [(5000, 1), (400_000, 9)])
+def test_length_is_known_with_the_end(site, size, level):
+    """Nobody says how long it will be, but all of it comes at once: the encoder is not made for more than that"""
+    s = site(conf=f"zstd_comp_level {level}; output_buffers 1 1m; sub_filter nothing something;")
+    s.file("i.html", page(size))
+    r = s.get("/files/i.html", accept="zstd")
+    assert "Content-Length" not in r.headers and unpack(r) == page(size)
+    assert zstandard.get_frame_parameters(r.body).window_size < 2 * size
+
+
 def test_without_threads(site):
     s = site(conf="zstd_comp_level 19; brotli_comp_level 11;", http="compress_threads 0;")
     s.page("/i", page(200_000), how="chunked")

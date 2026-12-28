@@ -39,6 +39,19 @@ const BROTLI_HINT: u64 = (1 << 20) - 1;
 pub const ZSTD_WINDOW: u32 = 23;
 
 impl Settings {
+    pub fn new(algorithm: Algorithm, level: i32, window: u32) -> Self {
+        let level = match (algorithm, level) {
+            // To zstd, that is its default. Here, a lower level has to be less work.
+            (Algorithm::Zstd, 0) => 3,
+            _ => level,
+        };
+        Self {
+            algorithm,
+            level,
+            window,
+        }
+    }
+
     /// How much input an encoder collects before it compresses that, unless it
     /// is told to flush.
     pub fn block(&self) -> usize {
@@ -696,6 +709,14 @@ mod tests {
             }
             assert!(s.small().memory(None) < 700 << 10, "{s:?}: {}", s.small().memory(None));
         }
+    }
+
+    #[test]
+    fn zero_is_the_default_of_zstd() {
+        let zero = Settings::new(Algorithm::Zstd, 0, 20);
+        assert_eq!(zero, Settings::new(Algorithm::Zstd, 3, 20));
+        assert_eq!(zero.small().level, 1);
+        assert_eq!(Settings::new(Algorithm::Brotli, 0, 19).level, 0);
     }
 
     #[test]
