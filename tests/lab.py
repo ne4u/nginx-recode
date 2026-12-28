@@ -67,6 +67,7 @@ class Angie:
         self.proc = subprocess.Popen(["angie", "-c", self.conf], stderr=subprocess.PIPE, text=True,
                                      env=os.environ | {"MALLOC_PERTURB_": "165"})
         wait_for(self.answers, what=f"Angie to start: {self.errors()}")
+        wait_for(lambda: len(self.workers()) == workers, what="the workers")
 
     def write(self, modules, server, http="", workers=2):
         load = "\n".join(f"load_module {m};" for m in modules)
