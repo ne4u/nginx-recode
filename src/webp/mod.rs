@@ -727,6 +727,8 @@ mod filter {
                     .update(&[conf.quality as u8, options.method, options.png_lossless.into()]);
                 (*ctx).hasher.update(&options.max_pixels.to_le_bytes());
                 (*ctx).hasher.update(&options.max_animation_pixels.to_le_bytes());
+                // And what has none, as it took too long.
+                (*ctx).hasher.update(&(conf.timeout as u64).to_le_bytes());
                 (*ctx).key = *(*ctx).hasher.finalize().as_bytes();
                 let limit = Duration::from_millis(conf.timeout as u64);
                 #[cfg(feature = "test-hooks")]

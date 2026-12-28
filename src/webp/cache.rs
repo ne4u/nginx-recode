@@ -149,9 +149,10 @@ impl<L: Lock> Cache<L> {
         }
         let image = self.copy_out(at, len);
         let same = self.change(|head| {
-            let same = head.generation == generation;
-            if same {
-                let mut entry = self.entry(at);
+            // After PIN seconds, others may have dropped it.
+            let found = self.find(key).filter(|&(place, _)| place == at);
+            let same = head.generation == generation && found.is_some();
+            if let Some((_, mut entry)) = found.filter(|_| same) {
                 entry.pins = entry.pins.saturating_sub(1);
                 self.set_entry(at, &entry);
             }
@@ -611,6 +612,46 @@ mod tests {
         }
         assert!(c.find(&key(1)).is_none());
         check(&c);
+    }
+
+    /// Someone stops for minutes while it copies an image, and others go on.
+    #[test]
+    fn a_late_reader() {
+        struct Late<'a>(Spin<'a>, Cell<u32>, &'a dyn Fn());
+        impl Lock for Late<'_> {
+            fn lock(&self) {
+                self.1.set(self.1.get() + 1);
+                // The first is of `new`, the next to find the image.
+                if self.1.get() == 3 {
+                    (self.2)();
+                }
+                self.0.lock();
+            }
+            fn unlock(&self) {
+                self.0.unlock();
+            }
+        }
+        let m = Memory::new(17 * 4100);
+        let c = m.cache();
+        for n in 0..3 {
+            c.put(&key(n), Some(&image(n, 9000)), 0, 1);
+        }
+        let others = || {
+            for n in 40..80 {
+                c.put(&key(n), Some(&image(n, 5000 + 1000 * (n as usize % 6))), 0, 2 + PIN);
+            }
+        };
+        let lock = Late(Spin(&m.2), Cell::new(0), &others);
+        let late = unsafe { Cache::new(m.0.as_ptr().cast_mut().cast(), m.1, lock) }.unwrap();
+        assert_eq!(late.get(&key(0), 1), None);
+        check(&c);
+        for n in 40..80 {
+            let found = c.get(&key(n), 2 + PIN);
+            assert!(
+                found.is_none() || found == Some(Found::Webp(image(n, 5000 + 1000 * (n as usize % 6)))),
+                "{n}"
+            );
+        }
     }
 
     #[test]

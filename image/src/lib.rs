@@ -106,12 +106,14 @@ fn load<'a>(data: &'a [u8], o: &Options, stop: &'a Stop) -> Result<Image<'a>, Fa
     }
     movie.next()?;
     movie.finish()?;
+    let mut data = pixels::memory(movie.canvas().len())?;
+    data.copy_from_slice(movie.canvas());
     let head = movie.head();
     Ok(Image::Still(Pixels {
         width: head.width,
         height: head.height,
         alpha: true,
-        data: movie.canvas().to_vec(),
+        data,
         icc: head.icc.clone(),
     }))
 }

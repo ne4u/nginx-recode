@@ -153,17 +153,23 @@ unsafe extern "C" fn on_done(ev: *mut ngx_event_t) {
     unsafe {
         Bell::quiet(ev);
         let collected = guard::guard(|| {
-            with(|w| {
+            let done = with(|w| {
+                let mut done = Vec::new();
                 for (id, packed) in w.pool.done() {
                     // Else the client has left.
                     let Some((ctx, cost)) = w.away.remove(&id) else {
                         continue;
                     };
                     w.backlog -= cost;
-                    super::take_back(ctx, packed);
-                    w.back.push(ctx);
+                    done.push((ctx, packed));
                 }
-            })
+                done
+            });
+            // That changes our state, too, if one has failed.
+            for (ctx, packed) in done.unwrap_or_default() {
+                super::take_back(ctx, packed);
+                with(|w| w.back.push(ctx));
+            }
         });
         if let Err(said) = collected {
             ngx_log_error!(NGX_LOG_ALERT, (*ev).log, "recode: compress done: {said}");
