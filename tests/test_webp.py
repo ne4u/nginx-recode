@@ -349,7 +349,8 @@ def test_nobody_waits_any_more(site):
     [c.close() for c in crowd]
     start = time.monotonic()
     wait_for(lambda: s.get("/j").headers["Content-Type"] == "image/webp", what="the thread to come free")
-    assert time.monotonic() - start < 1
+    # all of /first takes more than 5 s, and /j up to 1 s where processors are few
+    assert time.monotonic() - start < 3
     assert "BUSY" in s.statuses(5)
 
 
