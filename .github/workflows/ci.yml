@@ -38,7 +38,7 @@ jobs:
       # AWS-LC and Angie take far longer to compile than the module. The image
       # is the one that scripts/common.sh would build.
       - id: angie
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: angie-build.tar.zst
           key: angie-build-${{ matrix.arch }}-${{ hashFiles('corex-plat/angie/Dockerfile') }}
@@ -47,6 +47,12 @@ jobs:
         run: |
           docker build --target angie-build -f corex-plat/angie/Dockerfile -t corex-angie-build:local corex-plat
           docker save corex-angie-build:local | zstd -T0 -o angie-build.tar.zst
+      # Right away: actions/cache would only do it after a run without failures.
+      - if: steps.angie.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: angie-build.tar.zst
+          key: ${{ steps.angie.outputs.cache-primary-key }}
       - name: Load Angie
         if: steps.angie.outputs.cache-hit == 'true'
         run: zstd -dc angie-build.tar.zst | docker load
