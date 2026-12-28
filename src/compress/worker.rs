@@ -1,7 +1,7 @@
 //! What a worker process has of its own: its threads, and which responses wait
 //! for them.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -74,6 +74,26 @@ struct Worker {
 
 thread_local! {
     static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
+    /// What all encoders of this worker take, about. nginx's thread only.
+    static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A part of `compress_memory`, until it is dropped.
+pub struct Share(usize);
+
+impl Share {
+    /// None: there is not as much left of `limit`.
+    pub fn of(limit: usize, size: usize) -> Option<Self> {
+        let held = HELD.get().checked_add(size).filter(|&held| held <= limit)?;
+        HELD.set(held);
+        Some(Self(size))
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        HELD.set(HELD.get() - self.0);
+    }
 }
 
 fn with<T>(f: impl FnOnce(&mut Worker) -> T) -> Option<T> {

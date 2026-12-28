@@ -26,7 +26,7 @@ mod filter {
 
     use super::encoder::{Algorithm, Encoder, Settings, Then, ZSTD_WINDOW};
     use super::files;
-    use super::worker::{self, Packed, Piece};
+    use super::worker::{self, Packed, Piece, Share};
     use crate::accept::{self, Encodings};
     use crate::chain::{Next, guarded};
     use crate::conf::*;
@@ -58,6 +58,8 @@ mod filter {
     #[repr(C)]
     struct MainConf {
         threads: ngx_int_t,
+        /// How much a worker may take for encoders.
+        memory: usize,
         /// Whether any location compresses.
         used: bool,
         /// Whether any location has precompressed files.
@@ -181,7 +183,7 @@ mod filter {
     struct Commands {
         zstd: [ngx_command_t; 7],
         brotli: [ngx_command_t; 7],
-        rest: [ngx_command_t; 2],
+        rest: [ngx_command_t; 3],
     }
 
     #[rustfmt::skip]
@@ -192,6 +194,7 @@ mod filter {
                           c"brotli_buffers" c"brotli_types" c"brotli_static"),
         rest: [
             command(c"compress_threads", GLOBAL, ngx_conf_set_num_slot, MAIN, offset_of!(MainConf, threads)),
+            command(c"compress_memory", GLOBAL, ngx_conf_set_size_slot, MAIN, offset_of!(MainConf, memory)),
             ngx_command_t::empty(),
         ],
     };
@@ -243,6 +246,7 @@ mod filter {
             let conf = ngx_pcalloc((*cf).pool, size_of::<MainConf>()).cast::<MainConf>();
             if let Some(conf) = conf.as_mut() {
                 conf.threads = UNSET;
+                conf.memory = usize::MAX;
             }
             conf.cast()
         }
@@ -251,6 +255,7 @@ mod filter {
     unsafe extern "C" fn init_main(cf: *mut ngx_conf_t, conf: *mut c_void) -> *mut c_char {
         let conf = unsafe { &mut *conf.cast::<MainConf>() };
         set_default(&mut conf.threads, UNSET, 2);
+        set_default(&mut conf.memory, usize::MAX, 128 << 20);
         if !in_range(cf, "compress_threads", conf.threads, 0, 64) {
             return conf_error();
         }
@@ -502,6 +507,8 @@ mod filter {
         near: usize,
         /// How much the encoder has compressed since the last flush.
         put_off: usize,
+        /// Of the memory for encoders. None: this one is small.
+        share: Option<Share>,
         /// No threads for this one.
         here: bool,
 
@@ -558,6 +565,10 @@ mod filter {
                 stop(&raw mut **ctx);
             }
         }
+    }
+
+    unsafe fn memory_limit(r: *mut ngx_http_request_t) -> usize {
+        unsafe { (*(*(*r).main_conf.add(ctx_index())).cast::<MainConf>()).memory }
     }
 
     pub unsafe fn loc_conf<'a>(r: *mut ngx_http_request_t) -> &'a mut LocConf {
@@ -667,6 +678,7 @@ mod filter {
                 held: 0,
                 near: 0,
                 put_off: 0,
+                share: None,
                 here: !worker::is_there(),
                 packed: Vec::new(),
                 packed_at: 0,
@@ -797,6 +809,7 @@ mod filter {
             let _ = guard::guard(|| worker::forget(ctx));
             (*ctx).state = State::Failed;
             (*ctx).encoder = None;
+            (*ctx).share = None;
         }
     }
 
@@ -992,6 +1005,20 @@ mod filter {
                 }
             }
 
+            if ctx.encoder.is_none() && ctx.share.is_none() {
+                // This is the last moment: its level and window are final.
+                let whole = if then == Then::End {
+                    Some((ctx.held + len) as u64)
+                } else {
+                    ctx.len
+                };
+                ctx.share = Share::of(memory_limit(ctx.r), settings.memory(whole));
+                if ctx.share.is_none() {
+                    debug(ctx, "no memory for more");
+                    ctx.settings = settings.small();
+                }
+            }
+            let settings = ctx.settings;
             let work = settings.work(ctx.held, len, then);
             let mut long = !ctx.here && settings.cost_of_next(work, ctx.put_off) > LONG;
             if long && ctx.encoder.is_none() && worker::is_busy() {
@@ -1211,6 +1238,7 @@ mod filter {
             if then == Then::End {
                 ctx.state = State::Done;
                 ctx.encoder = None;
+                ctx.share = None;
                 ctx.packed = Vec::new();
             }
             if ctx.input.is_null() {

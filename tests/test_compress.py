@@ -5,6 +5,7 @@ import os
 import random
 import re
 import signal
+import struct
 import subprocess
 import threading
 import time
@@ -701,3 +702,33 @@ def test_nothing_leaks(site):
     round_()
     print(f"{before} MB, then {held()} MB")
     assert held() - before < 15
+
+
+@pytest.mark.parametrize("encoding,conf", [("br", "brotli_comp_level 6;"), ("br", "brotli_comp_level 9;"),
+                                           ("zstd", "zstd_comp_level 19;")])
+def test_memory_is_limited(site, encoding, conf):
+    """One HTTP/2 connection with many requests, whose client takes nothing"""
+    s = site(conf=conf, http="compress_memory 64m;", workers=1)
+    s.file("i.html", page(2_000_000))
+    pid, = s.s.workers()
+
+    def held():
+        return int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{pid}/status").read())[1]) >> 10
+
+    def frame(kind, flags, stream, data=b""):
+        return struct.pack(">I", len(data))[1:] + bytes([kind, flags]) + struct.pack(">I", stream) + data
+
+    def line(name, value):
+        return b"\x00" + bytes([len(name)]) + name + bytes([len(value)]) + value
+    ask = b"\x82\x86" + b"".join(line(*h) for h in (
+        (b":path", b"/files/i.html"), (b":authority", b"a"), (b"accept-encoding", encoding.encode())))
+    before, c = held(), Client(s.port)
+    c.sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, struct.pack(">HI", 4, 0))
+                   + b"".join(frame(1, 5, 1 + 2 * i, ask) for i in range(100)))
+    time.sleep(2)
+    assert held() - before < 200
+    # others get theirs all the same, and with full strength once those have left
+    small = s.get("/files/i.html", accept=encoding)
+    assert unpack(small) == page(2_000_000)
+    c.close()
+    wait_for(lambda: len(s.get("/files/i.html", accept=encoding).body) < 0.95 * len(small.body), what="memory")

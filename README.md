@@ -112,14 +112,19 @@ gets the directives, and the others do nothing.
 | `zstd_buffers`, `brotli_buffers` | `8 16k` | number and size, for what the client has not taken yet |
 | `zstd_static`, `brotli_static` | `off` | see below |
 | `compress_threads number` | `2` | per worker, in `http` only. `0`: no threads |
+| `compress_memory size` | `128m` | what a worker may take for responses in progress, in `http` only. See below |
 
 What takes longer than half a millisecond runs on threads, so other requests of the
 worker do not wait for it. If those have more than 0.1 s of work each waiting, new
 responses are compressed at zstd level 3 or brotli level 4 at most, until that is
 done. So a high level cannot stop a server; it only gets less use under load.
 
-A response in progress takes about 1 to 2.5 MB of memory at low levels, up to 17 MB
-with zstd 19, and 37 MB with brotli 9. Small ones take far less.
+A long response takes about 2 MB of memory while it is in progress with zstd 1, 9 MB
+with brotli 6, 19 MB with zstd 19, and 40 MB with brotli 9. Small ones take far less.
+A client that reads slowly keeps that for as long as it likes, and can ask for a
+hundred responses in one connection. So when `compress_memory` is used up, new
+responses are compressed at level 1 with a window of 64k, which takes about as much
+memory as gzip, until others have ended.
 
 `$compress_ratio`, `$compress_in` and `$compress_out` are for logs: `4.31`, and the
 bytes before and after. Empty for what this module did not compress.
