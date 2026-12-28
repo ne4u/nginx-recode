@@ -23,8 +23,8 @@ pub enum Outcome {
     Webp(Buffer),
     /// This image will never do.
     Never(String),
-    /// Not now: it took too long, or there was no memory.
-    NotNow(&'static str),
+    TooLong,
+    NoMemory,
     Panicked(String),
 }
 
@@ -41,8 +41,8 @@ impl Job for Work {
             Ok(Ok(webp)) => Outcome::Webp(Buffer::from_vec(webp)),
             Ok(Err(Fail::Skip(why))) => Outcome::Never(why.into()),
             Ok(Err(Fail::Bad(why))) => Outcome::Never(why),
-            Ok(Err(Fail::NoMemory)) => Outcome::NotNow("out of memory"),
-            Ok(Err(Fail::Stopped)) => Outcome::NotNow("took too long"),
+            Ok(Err(Fail::NoMemory)) => Outcome::NoMemory,
+            Ok(Err(Fail::Stopped)) => Outcome::TooLong,
             Err(said) => Outcome::Panicked(said),
         }
     }
@@ -112,8 +112,8 @@ mod tests {
         let long = Duration::from_secs(30);
         assert!(matches!(run(&image, long, false, false), Outcome::Webp(b) if b.starts_with(b"RIFF")));
         assert!(matches!(run(&image, long, true, false), Outcome::Panicked(said) if said.contains("asked to")));
-        assert!(matches!(run(&image, Duration::ZERO, false, false), Outcome::NotNow(_)));
-        assert!(matches!(run(&image, long, false, true), Outcome::NotNow(_)));
+        assert!(matches!(run(&image, Duration::ZERO, false, false), Outcome::TooLong));
+        assert!(matches!(run(&image, long, false, true), Outcome::TooLong));
         let text = Arc::new(Buffer::from_vec(b"text".to_vec()));
         assert!(matches!(run(&text, long, false, false), Outcome::Never(_)));
     }

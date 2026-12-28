@@ -402,7 +402,8 @@ def test_timeout_and_later(site, upstream):
     assert 0.4 < time.monotonic() - start < 1.2
     load(first.recv())
     wait_for(lambda: all(s.get(f"/{i}").headers["Content-Type"] == "image/webp" for i in range(3)))
-    assert s.statuses(7)[:3] == ["TIMEOUT"] * 3 and "HIT" in s.statuses()
+    s.get("/0")         # the others may have waited for the conversion
+    assert s.statuses(8)[:3] == ["TIMEOUT"] * 3 and "HIT" in s.statuses(8)
 
 
 def test_too_slow_is_remembered(site):
@@ -415,6 +416,17 @@ def test_too_slow_is_remembered(site):
         assert want <= time.monotonic() - start < want + 0.6
         time.sleep(1.2)
     assert s.statuses(2) == ["TIMEOUT", "SKIPPED"]
+
+
+def test_too_slow_for_all(site):
+    """who comes later waits less, as the conversion ends for both"""
+    s = site(conf="webp_method 6; webp_timeout 1s;", workers=1)
+    data = slow_picture()
+    s.page("/i", data)
+    first = s.ask("/i")
+    time.sleep(0.3)
+    assert is_original(s.get("/i"), data) and is_original(first.recv(), data)
+    assert s.statuses(2) == ["TIMEOUT"] * 2
 
 
 def test_before_nginx_gives_up(site):
