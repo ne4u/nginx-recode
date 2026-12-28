@@ -72,7 +72,8 @@ odd: damaged or cut files, CMYK, a gray image with a profile, a PNG in other col
 than sRGB and without a profile, a PNG with an EXIF rotation, frames beyond the
 canvas, animations with a canvas of more than 4 million pixels. The same goes for
 everything that is not a complete `200` to a `GET` without `Range`, that has a
-`Content-Encoding`, or says `Cache-Control: no-transform`.
+`Content-Encoding`, or says `Cache-Control: no-transform`, and in locations with
+`slice`, where an image comes in parts.
 
 Color profiles go along. JPEG images are turned upright, all other metadata is
 dropped.

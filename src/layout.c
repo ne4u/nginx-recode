@@ -76,6 +76,8 @@ recode_request_bit(ngx_http_request_t *r, ngx_uint_t what)
     case 7: return r->buffered == 1;
     case 8: return r->root_tested;
     case 9: return r->error_page;
+    case 10: return r->subrequest_ranges;
+    case 11: return r->subrequest_in_memory;
     }
 
     return 0;

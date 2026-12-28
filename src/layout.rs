@@ -113,7 +113,7 @@ fn bit_fields_of_a_request() {
     let wrong = seen!(
         ngx_http_request_t,
         recode_request_bit,
-        10,
+        12,
         set_header_only,
         set_filter_need_in_memory,
         set_main_filter_need_in_memory,
@@ -123,7 +123,9 @@ fn bit_fields_of_a_request() {
         set_done,
         set_buffered,
         set_root_tested,
-        set_error_page
+        set_error_page,
+        set_subrequest_ranges,
+        set_subrequest_in_memory
     );
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

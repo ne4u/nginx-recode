@@ -423,6 +423,12 @@ mod filter {
             if out.status != NGX_HTTP_OK as ngx_uint_t || !ptr::eq(r, (*r).main) {
                 return false;
             }
+            // The slice module says 200 and the whole length, but only the first
+            // slice comes in this request. Subrequests bring the others, and
+            // would overtake the header that we hold.
+            if (*r).subrequest_ranges() != 0 {
+                return false;
+            }
             let kind = bytes(ngx_str_t {
                 len: out.content_type_len.min(out.content_type.len),
                 ..out.content_type
@@ -592,6 +598,12 @@ mod filter {
                 crate::hooks::panic_if_asked(r, "webp-body");
             });
             if ctx.is_null() {
+                if !input.is_null() && holds_the_header_of(r) {
+                    let log = (*(*r).connection).log;
+                    ngx_log_error!(NGX_LOG_ALERT, log, "recode: webp: a subrequest is ahead of the header");
+                    (*(*r).connection).set_error(1);
+                    return ERROR;
+                }
                 return NEXT.body(r, input);
             }
             match &(*ctx).state {
@@ -622,6 +634,19 @@ mod filter {
                 last,
                 if last { ptr::null_mut() } else { input },
             )
+        }
+    }
+
+    /// Whether `r` is a subrequest whose output would reach the client before the
+    /// header of the response it belongs to.
+    unsafe fn holds_the_header_of(r: *mut ngx_http_request_t) -> bool {
+        unsafe {
+            let main = (*r).main;
+            !ptr::eq(r, main)
+                && (*r).subrequest_in_memory() == 0
+                && ctx_of(main)
+                    .as_ref()
+                    .is_some_and(|ctx| !matches!(ctx.state, State::Passing))
         }
     }
 
