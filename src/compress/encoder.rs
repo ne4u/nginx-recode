@@ -2,9 +2,9 @@
 
 use core::ffi::c_int;
 use core::mem::MaybeUninit;
-use core::ptr::{self, NonNull};
+use core::ptr::NonNull;
 
-use brotlic_sys as br;
+use mbrotli::{Compressor, EncoderConfig, EncoderSessionOwned, EncoderStatus, InputSize, Operation, Quality, Window};
 use zstd_sys as zs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +57,7 @@ impl Settings {
     pub fn block(&self) -> usize {
         1 << match (self.algorithm, self.level) {
             (Algorithm::Zstd, _) => self.window.min(17),
-            (Algorithm::Brotli, ..=1) => 0,
+            (Algorithm::Brotli, ..=1) => self.brotli_window(None),
             (Algorithm::Brotli, 2..=3) => 14,
             (Algorithm::Brotli, 4..=8) => 16,
             (Algorithm::Brotli, _) => self.window.clamp(16, 18),
@@ -68,7 +68,11 @@ impl Settings {
     /// `held` bytes gets `len` more.
     pub fn work(&self, held: usize, len: usize, then: Then) -> usize {
         match then {
-            Then::GoOn => (held + len) / self.block() * self.block(),
+            Then::GoOn => {
+                // brotli keeps a full block until it has seen that more follows.
+                let kept = usize::from(self.algorithm == Algorithm::Brotli);
+                (held + len).saturating_sub(kept) / self.block() * self.block()
+            }
             _ => held + len,
         }
     }
@@ -82,7 +86,7 @@ impl Settings {
             53_000, 84_000, 95_000, 150_000, 150_000,
         ];
         const BROTLI: [u64; 12] = [
-            1_700, 2_700, 4_700, 5_300, 7_200, 13_000, 15_000, 16_000, 19_000, 23_000, 360_000, 970_000,
+            1_700, 2_700, 4_700, 5_300, 7_200, 13_000, 15_000, 16_000, 19_000, 23_000, 290_000, 650_000,
         ];
         let (table, first) = match self.algorithm {
             Algorithm::Zstd => (&ZSTD[..], 1),
@@ -119,25 +123,59 @@ impl Settings {
                 zs::ZSTD_freeCCtxParams(params);
                 if zs::ZSTD_isError(size) != 0 { usize::MAX } else { size }
             },
-            Algorithm::Brotli => {
-                let window = window_for(self.window, 10, len) as c_int;
-                let most = len.map_or(BROTLI_HINT, |len| len.min(BROTLI_HINT));
-                // SAFETY: it only calculates.
-                let size = unsafe { br::BrotliEncoderEstimatePeakMemoryUsage(self.level, window, most as usize) };
-                // From level 10 on, that has 200 MB for what takes about as much
-                // as all the rest.
-                if self.level < 10 {
-                    size
-                } else {
-                    size.saturating_sub(200 << 20) * 2
-                }
-            }
+            Algorithm::Brotli => self.brotli_memory(len),
         }
     }
 
-    /// The same, but with no more memory than gzip takes.
+    /// Fits what was measured with windows of 64 kB to 16 MB, and responses of
+    /// 5 kB to 20 MB.
+    fn brotli_memory(&self, len: Option<u64>) -> usize {
+        let len = len.map_or(usize::MAX, |len| usize::try_from(len).unwrap_or(usize::MAX));
+        let window = 1 << self.brotli_window(None);
+        // What it keeps of the input, and has found in there.
+        let input = len.min(2 * window) / 2 * 9;
+        let start = len.min(64 << 10);
+        let small = len <= start || window <= 64 << 10;
+        let tables = match self.level {
+            ..=0 => 50 << 10,
+            1 => 640 << 10,
+            2..=3 => 330 << 10,
+            4..=8 if small => (640 << 10) + 11 * start,
+            4 => 1_700 << 10,
+            5 => 2_500 << 10,
+            6 => 3_800 << 10,
+            7 => 9_500 << 10,
+            8 if len <= 128 << 10 => 4_000 << 10,
+            8 => 17_600 << 10,
+            9 if small => (1_900 << 10) + 8 * start,
+            9 if len <= 128 << 10 => 4_600 << 10,
+            9 if len <= 256 << 10 => 13_900 << 10,
+            9 => 35_700 << 10,
+            level => {
+                let block = len.min(self.block()) * if level == 10 { 52 } else { 90 };
+                (1 << 20) + block + 8 * len.min(window)
+            }
+        };
+        tables + input
+    }
+
+    /// At levels 0 and 1, this is only how much it collects, and all of that
+    /// would be compressed at once.
+    fn brotli_window(&self, len: Option<u64>) -> u32 {
+        let most = if self.level <= 1 {
+            self.window.min(16)
+        } else {
+            self.window
+        };
+        window_for(most, 10, len)
+    }
+
+    /// The same, but with about as much memory as gzip takes.
     pub fn small(mut self) -> Self {
-        self.level = self.level.min(1);
+        self.level = self.level.min(match self.algorithm {
+            Algorithm::Zstd => 1,
+            Algorithm::Brotli => 0,
+        });
         self.window = self.window.min(16);
         self
     }
@@ -180,15 +218,19 @@ pub enum Then {
 
 enum Inner {
     Zstd(NonNull<zs::ZSTD_CCtx>),
-    Brotli(NonNull<br::BrotliEncoderState>),
+    Brotli(Box<EncoderSessionOwned>),
 }
 
 pub struct Encoder {
     inner: Inner,
 }
 
-// SAFETY: neither library ties its state to a thread.
+// SAFETY: zstd does not tie its state to a thread, and the other one is `Send`.
 unsafe impl Send for Encoder {}
+const _: fn() = || {
+    fn is_send<T: Send>() {}
+    is_send::<EncoderSessionOwned>();
+};
 
 pub type Failed = &'static str;
 
@@ -219,31 +261,20 @@ impl Encoder {
     }
 
     fn brotli(settings: &Settings, len: Option<u64>) -> Result<Self, Failed> {
-        // SAFETY: an instance of our own, which `new` owns from here on. Without
-        // functions for memory, it uses malloc().
-        let state = NonNull::new(unsafe { br::BrotliEncoderCreateInstance(None, None, ptr::null_mut()) })
-            .ok_or("no memory for brotli")?;
-        let new = Self {
-            inner: Inner::Brotli(state),
-        };
-        let window = window_for(settings.window, 10, len);
-        for (what, value) in [
-            (
-                br::BrotliEncoderParameter_BROTLI_PARAM_QUALITY,
-                settings.level.max(0) as u32,
-            ),
-            (br::BrotliEncoderParameter_BROTLI_PARAM_LGWIN, window),
-            (
-                br::BrotliEncoderParameter_BROTLI_PARAM_SIZE_HINT,
-                len.unwrap_or(0).min(BROTLI_HINT) as u32,
-            ),
-        ] {
-            // SAFETY: as above.
-            if unsafe { br::BrotliEncoderSetParameter(state.as_ptr(), what, value) } == 0 {
-                return Err("brotli does not take a setting");
-            }
-        }
-        Ok(new)
+        const SETTING: Failed = "brotli does not take a setting";
+        let level = u8::try_from(settings.level.max(0)).map_err(|_| SETTING)?;
+        let config = EncoderConfig::new()
+            .with_quality(Quality::try_from(level).map_err(|_| SETTING)?)
+            .with_window(Window::standard(settings.brotli_window(len) as u8).map_err(|_| SETTING)?);
+        // Like C's size hint: it chooses the tables, and may be wrong.
+        let size = len.map_or(InputSize::Unknown, |len| InputSize::Exact(len.min(BROTLI_HINT)));
+        let session = Compressor::new(config)
+            .map_err(|_| SETTING)?
+            .into_session(size.into())
+            .map_err(|_| "no memory for brotli")?;
+        Ok(Self {
+            inner: Inner::Brotli(Box::new(session)),
+        })
     }
 
     /// Takes from the front of `input`, and writes to `room`. Returns how much
@@ -255,9 +286,9 @@ impl Encoder {
         then: Then,
         room: &mut [MaybeUninit<u8>],
     ) -> Result<(usize, bool), Failed> {
-        let (space, start) = (room.len(), room.as_mut_ptr().cast::<u8>());
+        let space = room.len();
         let written;
-        let all = match self.inner {
+        let all = match &mut self.inner {
             Inner::Zstd(ctx) => {
                 let mut from = zs::ZSTD_inBuffer {
                     src: input.as_ptr().cast(),
@@ -265,7 +296,7 @@ impl Encoder {
                     pos: 0,
                 };
                 let mut to = zs::ZSTD_outBuffer {
-                    dst: start.cast(),
+                    dst: room.as_mut_ptr().cast(),
                     size: space,
                     pos: 0,
                 };
@@ -287,37 +318,18 @@ impl Encoder {
                     _ => left == 0,
                 }
             }
-            Inner::Brotli(state) => {
-                let (mut from, mut left) = (input.as_ptr(), input.len());
-                let (mut to, mut space_left) = (start, space);
+            Inner::Brotli(session) => {
                 let how = match then {
-                    Then::GoOn => br::BrotliEncoderOperation_BROTLI_OPERATION_PROCESS,
-                    Then::Flush => br::BrotliEncoderOperation_BROTLI_OPERATION_FLUSH,
-                    Then::End => br::BrotliEncoderOperation_BROTLI_OPERATION_FINISH,
+                    Then::GoOn => Operation::Process,
+                    Then::Flush => Operation::Flush,
+                    Then::End => Operation::Finish,
                 };
-                let state = state.as_ptr();
-                // SAFETY: as above.
-                let fine = unsafe {
-                    br::BrotliEncoderCompressStream(
-                        state,
-                        how,
-                        &mut left,
-                        &mut from,
-                        &mut space_left,
-                        &mut to,
-                        ptr::null_mut(),
-                    )
-                };
-                if fine == 0 {
-                    return Err("brotli failed");
-                }
-                *input = &input[input.len() - left..];
-                written = space - space_left;
-                // SAFETY: as above.
-                let more = unsafe { br::BrotliEncoderHasMoreOutput(state) } != 0;
+                let done = session.process_uninit(input, room, how).map_err(|_| "brotli failed")?;
+                *input = &input[done.consumed..];
+                written = done.produced;
                 match then {
-                    Then::End => unsafe { br::BrotliEncoderIsFinished(state) != 0 },
-                    _ => input.is_empty() && !more,
+                    Then::End => done.status == EncoderStatus::Finished,
+                    _ => input.is_empty() && done.status == EncoderStatus::NeedsInput,
                 }
             }
         };
@@ -343,14 +355,9 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        // SAFETY: nobody else has them.
-        unsafe {
-            match self.inner {
-                Inner::Zstd(ctx) => {
-                    zs::ZSTD_freeCCtx(ctx.as_ptr());
-                }
-                Inner::Brotli(state) => br::BrotliEncoderDestroyInstance(state.as_ptr()),
-            }
+        if let Inner::Zstd(ctx) = self.inner {
+            // SAFETY: nobody else has it.
+            unsafe { zs::ZSTD_freeCCtx(ctx.as_ptr()) };
         }
     }
 }
@@ -363,7 +370,46 @@ fn window_for(most: u32, least: u32, len: Option<u64>) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use core::cell::Cell;
+    use core::ptr;
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    use brotlic_sys as br;
+
     use super::*;
+
+    thread_local! {
+        /// Bytes that this thread holds, and the most it held.
+        static HELD: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+    }
+
+    struct Counting;
+
+    impl Counting {
+        fn add(n: isize) {
+            let (now, most) = HELD.get();
+            HELD.set((now + n, most.max(now + n)));
+        }
+    }
+
+    // SAFETY: all of it is the system's.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            Self::add(layout.size() as isize);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            Self::add(layout.size() as isize);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            Self::add(-(layout.size() as isize));
+            unsafe { System.dealloc(p, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
 
     /// Something like a page: words that repeat, and numbers that do not.
     fn text(len: usize) -> Vec<u8> {
@@ -565,6 +611,7 @@ mod tests {
         for (algorithm, level, window) in [
             (Algorithm::Zstd, 19, 20),
             (Algorithm::Zstd, 19, 15),
+            (Algorithm::Brotli, 1, 19),
             (Algorithm::Brotli, 9, 19),
             (Algorithm::Brotli, 11, 19),
             (Algorithm::Brotli, 11, 17),
@@ -636,63 +683,22 @@ mod tests {
 
     #[test]
     fn memory_is_about_right() {
-        use core::ffi::c_void;
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        static NOW: AtomicUsize = AtomicUsize::new(0);
-        static MOST: AtomicUsize = AtomicUsize::new(0);
-        extern "C" fn get(_: *mut c_void, n: usize) -> *mut c_void {
-            MOST.fetch_max(NOW.fetch_add(n, Relaxed) + n, Relaxed);
-            // SAFETY: room for the size before what brotli gets.
-            unsafe {
-                let p = libc::malloc(n + 16).cast::<usize>();
-                p.write(n);
-                p.add(2).cast()
-            }
-        }
-        extern "C" fn put(_: *mut c_void, p: *mut c_void) {
-            // SAFETY: it is from `get`.
-            unsafe {
-                if let Some(p) = NonNull::new(p.cast::<usize>()) {
-                    NOW.fetch_sub(p.sub(2).read(), Relaxed);
-                    libc::free(p.sub(2).as_ptr().cast());
-                }
-            }
-        }
         let data = text(400_000);
-        for s in all().chain(all().filter(|s| s.level > 1).map(Settings::small).take(1)) {
-            for len in [5000, 60_000, data.len()] {
+        for s in all() {
+            for len in [5000, 60_000, 100_000, data.len()] {
+                let mut out = Vec::with_capacity(len + 10_000);
+                let before = HELD.get().0;
+                HELD.set((before, before));
                 let mut e = Encoder::new(&s, Some(len as u64)).unwrap();
-                if let Inner::Brotli(_) = e.inner {
-                    // SAFETY: as in `brotli`, with functions that count.
-                    unsafe {
-                        let state = br::BrotliEncoderCreateInstance(Some(get), Some(put), ptr::null_mut());
-                        for (what, value) in [
-                            (br::BrotliEncoderParameter_BROTLI_PARAM_QUALITY, s.level as u32),
-                            (
-                                br::BrotliEncoderParameter_BROTLI_PARAM_LGWIN,
-                                window_for(s.window, 10, Some(len as u64)),
-                            ),
-                            (
-                                br::BrotliEncoderParameter_BROTLI_PARAM_SIZE_HINT,
-                                (len as u64).min(BROTLI_HINT) as u32,
-                            ),
-                        ] {
-                            br::BrotliEncoderSetParameter(state, what, value);
-                        }
-                        e = Encoder {
-                            inner: Inner::Brotli(NonNull::new(state).unwrap()),
-                        };
-                    }
-                }
                 // As much at once as the filter gets.
                 for piece in data[..len].chunks(32 << 10) {
-                    e.whole_step(piece, Then::GoOn, &mut Vec::new()).unwrap();
+                    e.whole_step(piece, Then::GoOn, &mut out).unwrap();
                 }
-                e.whole_step(&[], Then::End, &mut Vec::new()).unwrap();
+                e.whole_step(&[], Then::End, &mut out).unwrap();
                 let really = match e.inner {
                     // SAFETY: it is ours.
                     Inner::Zstd(ctx) => unsafe { zs::ZSTD_sizeof_CCtx(ctx.as_ptr()) },
-                    Inner::Brotli(_) => MOST.swap(0, Relaxed),
+                    Inner::Brotli(_) => (HELD.get().1 - before) as usize,
                 };
                 drop(e);
                 let guess = s.memory(Some(len as u64));
@@ -708,6 +714,49 @@ mod tests {
                 );
             }
             assert!(s.small().memory(None) < 700 << 10, "{s:?}: {}", s.small().memory(None));
+        }
+    }
+
+    /// From level 2 on, mbrotli does what Google's encoder does.
+    #[test]
+    fn the_same_as_google() {
+        let data = text(300_000);
+        for s in all().filter(|s| s.algorithm == Algorithm::Brotli && s.level >= 2) {
+            for len in [1, 5000, 70_000, data.len()] {
+                let mut ours = Vec::new();
+                let mut e = Encoder::new(&s, Some(len as u64)).unwrap();
+                e.whole_step(&data[..len], Then::End, &mut ours).unwrap();
+                let mut theirs = vec![0u8; len + 1000];
+                // SAFETY: both buffers have their real sizes.
+                let n = unsafe {
+                    let state = br::BrotliEncoderCreateInstance(None, None, ptr::null_mut());
+                    for (what, value) in [
+                        (br::BrotliEncoderParameter_BROTLI_PARAM_QUALITY, s.level as u32),
+                        (
+                            br::BrotliEncoderParameter_BROTLI_PARAM_LGWIN,
+                            window_for(s.window, 10, Some(len as u64)),
+                        ),
+                        (br::BrotliEncoderParameter_BROTLI_PARAM_SIZE_HINT, len as u32),
+                    ] {
+                        assert_ne!(br::BrotliEncoderSetParameter(state, what, value), 0);
+                    }
+                    let (mut left, mut from) = (len, data.as_ptr());
+                    let (mut room, mut to) = (theirs.len(), theirs.as_mut_ptr());
+                    br::BrotliEncoderCompressStream(
+                        state,
+                        br::BrotliEncoderOperation_BROTLI_OPERATION_FINISH,
+                        &mut left,
+                        &mut from,
+                        &mut room,
+                        &mut to,
+                        ptr::null_mut(),
+                    );
+                    assert_ne!(br::BrotliEncoderIsFinished(state), 0);
+                    br::BrotliEncoderDestroyInstance(state);
+                    theirs.len() - room
+                };
+                assert!(ours == theirs[..n], "{s:?} {len}: {} and {n}", ours.len());
+            }
         }
     }
 
