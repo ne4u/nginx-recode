@@ -246,7 +246,8 @@ def test_limits(site):
     for how in ("length", "chunked", "close"):
         s.page("/i", data, how=how)
         assert is_original(s.get("/i"), data)
-    s = site(http="webp_memory 100k;")
+    # with two, a request may get into the log before the one that came before it
+    s = site(http="webp_memory 100k;", workers=1)
     small = save(photo(picture(200, 150)), quality=90)
     assert len(small) < 50_000
     s.page("/s", small)
