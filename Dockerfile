@@ -49,6 +49,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-pytest 
 COPY --from=check /out /out
 COPY --from=build /out /out
 ENV PYTHONDONTWRITEBYTECODE=1
-ENTRYPOINT ["python3", "-m", "pytest", "-p", "no:cacheprovider", "-q", "-n", "5", \
+# Never more tests at once than processors: the threads that convert have a low
+# priority, get no time then, and tests that wait for them fail.
+ENTRYPOINT ["python3", "-m", "pytest", "-p", "no:cacheprovider", "-q", "-n", "auto", "--maxprocesses", "5", \
     "-W", "error::pytest.PytestUnhandledThreadExceptionWarning"]
 CMD ["/tests"]

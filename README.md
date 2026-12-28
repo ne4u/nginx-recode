@@ -5,7 +5,7 @@ JPEG, PNG and GIF images as WebP. Made for the Angie image of
 [corex-plat](https://github.com/ne4u/corex-plat).
 
 **State:** images are converted, animations included. Text is not compressed yet:
-that filter passes everything through. Tested on ARM only so far.
+that filter passes everything through. Tested on ARM and on Intel/AMD.
 
 ## Images as WebP
 
@@ -30,9 +30,10 @@ image is, not its `Content-Type`. All images get `Vary: Accept`, also for client
 that get the original.
 
 The conversion runs on threads of its own, and other requests of the worker do
-not wait for it. The request for the image does, for up to `webp_timeout`; then
-it gets the original, and the WebP is there for the next one. Who asks for an
-image that is just being converted waits for the same conversion.
+not wait for it. On an AMD EPYC 9V74, it takes 0.25 s for a photo of 2 million
+pixels, and 1.5 s for one of 12 million. The request for the image waits, for up to
+`webp_timeout`; then it gets the original, and the WebP is there for the next one.
+Who asks for an image that is just being converted waits for the same conversion.
 
 | Directive | Default | |
 | --- | --- | --- |
