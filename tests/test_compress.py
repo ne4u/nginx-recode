@@ -376,7 +376,8 @@ def test_next_to_the_modules_it_replaces(site, ours):
 
 
 def test_variables(site):
-    s = site()
+    # two would write the log in any order: a response is logged after it is sent
+    s = site(workers=1)
     body = page(60_000)
     s.page("/i", body)
     s.page("/chunked", body, how="chunked")
@@ -395,8 +396,9 @@ SAVED = """log_format s '$uri|$compress_saved|$gzip_saved|$status'; access_log _
 
 def test_bytes_saved(site):
     """what Angie's metric module adds up"""
+    # two would write the log in any order: a response is logged after it is sent
     s = site(http=SAVED, conf="metric saved ours=$compress_saved; metric saved gzip=$gzip_saved; zstd_min_length 1;",
-             server="location /status/ { api /status/; }")
+             server="location /status/ { api /status/; }", workers=1)
     body, noise = page(60_000), random.Random(1).randbytes(200)
     s.page("/i", body)
     s.page("/chunked", body, how="chunked")
@@ -571,6 +573,24 @@ def test_too_much_at_once(site):
         sizes.append(len(r.body))
     assert s.said("threads are busy") and s.said("to a thread")
     assert max(sizes) > min(sizes) * 1.05
+
+
+def test_the_first_piece_counts(site):
+    """for those that come right after it, before a thread has done anything"""
+    s = site(conf="brotli_comp_level 11; output_buffers 1 1m;", http="compress_threads 1;", workers=1)
+    body = page(1_000_000)
+    s.file("i.html", body)
+    both = [Client(s.port) for _ in range(2)]
+    for c in both:
+        assert s.get("/quick", client=c).body == b"quick"
+    # nginx gets both requests at once
+    worker, = s.s.workers()
+    os.kill(worker, signal.SIGSTOP)
+    for c in both:
+        s.ask("/files/i.html", "br", client=c)
+    os.kill(worker, signal.SIGCONT)
+    assert [unpack(c.recv()) == body for c in both] == [True, True]
+    assert s.said("to a thread") and s.said("threads are busy") == 1
 
 
 def test_client_leaves(site):
