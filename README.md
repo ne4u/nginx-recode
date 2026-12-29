@@ -92,7 +92,7 @@ These can be in `http`, `server`, `location` and `if`. The rest is for `http` on
 | `webp_threads number` | `2` | per worker, with a lower priority than the worker |
 | `webp_queue number` | `64` | how many more images may wait for a thread, per worker. Beyond that, the original goes out at once |
 | `webp_memory size` | `128m` | what a worker may hold in images on their way. What a thread needs to convert comes on top: 17 MB for a photo of 2 million pixels, up to 140 MB for one of 16 million, and up to 250 MB for one with transparency |
-| `webp_cache size` | `32m` | results, shared by all workers. Survives a reload, not a restart. `0` for none |
+| `webp_cache size` | `32m` | results, shared by all workers. Takes memory only as it fills, although Angie's API shows the zone `recode_webp` as full from the start. Survives a reload, not a restart. `0` for none |
 
 The cache goes by the content of an image, not by its URL. It also remembers what
 cannot be converted, and for ten minutes what took too long.

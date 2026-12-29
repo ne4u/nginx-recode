@@ -578,6 +578,29 @@ def test_nothing_leaks(site):
     assert held() - before < 15
 
 
+def test_cache_takes_memory_as_it_fills(site):
+    s = site(workers=1, http="webp_cache 64m;")
+
+    def held():
+        """MB of the cache that are in use, as the system sees it"""
+        pid, = s.s.workers()
+        maps = re.findall(r"^\S+ rw-s .*\nSize:\s+(\d+) kB\n(?:.*\n)*?Rss:\s+(\d+) kB", open(f"/proc/{pid}/smaps").read(), re.M)
+        rss, = [int(rss) for size, rss in maps if int(size) == 64 << 10]
+        return rss / 1024
+    assert held() < 1
+    data = photo(picture(900, 700))
+    total = 0
+    for i in range(12):
+        s.page(f"/{i}", save(data, quality=95 - i))
+        total += len(s.get(f"/{i}").body)
+    assert s.statuses(12) == ["CONVERTED"] * 12
+    assert total / (1 << 20) < held() < 1 + 1.2 * total / (1 << 20)
+    s.s.reload()                # keeps them, and does not go through all of it either
+    assert held() < 1
+    s.get("/3")
+    assert s.statuses(13)[-1] == "HIT"
+
+
 # ---------------------------------------------------------------- animations
 
 def movie(n=8, size=(320, 240), fmt="GIF", step=0):

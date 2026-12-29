@@ -5,6 +5,9 @@
 //! each number is checked before use, so that nothing in there can make a
 //! worker read or write elsewhere.
 //!
+//! A block that was never used is not written to either: the system only gives
+//! memory for what was. So the cache takes as much as there was in it at most.
+//!
 //! The lock is held to find or to link an entry, but not while an image is
 //! copied. An entry that is being copied is pinned, and stays where it is.
 
@@ -21,7 +24,7 @@ const OTHER: usize = 8;
 /// Seconds after which a pin was left by a worker that died.
 const PIN: u32 = 60;
 
-const MAGIC: u64 = u64::from_le_bytes(*b"recode 2");
+const MAGIC: u64 = u64::from_le_bytes(*b"recode 3");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -33,7 +36,11 @@ struct Head {
     changing: u32,
     /// Counts how often everything was dropped.
     generation: u32,
+    /// The list of those that were given back.
     free: u32,
+    /// This block and all behind it were never used, and are in no list.
+    unused: u32,
+    /// Of both kinds.
     free_count: u32,
     newest: u32,
     oldest: u32,
@@ -236,16 +243,14 @@ impl<L: Lock> Cache<L> {
         for i in 0..self.buckets {
             self.write(size_of::<Head>() + 4 * i as usize, NONE);
         }
-        for i in 0..self.blocks {
-            self.set_next(i, if i + 1 < self.blocks { i + 1 } else { NONE });
-        }
         self.set_head(&Head {
             magic: MAGIC,
             blocks: self.blocks,
             buckets: self.buckets,
             changing: 0,
             generation,
-            free: 0,
+            free: NONE,
+            unused: 0,
             free_count: self.blocks,
             newest: NONE,
             oldest: NONE,
@@ -343,15 +348,29 @@ impl<L: Lock> Cache<L> {
 
     /// The first of `n` blocks in a row. There must be as many.
     fn take(&self, head: &mut Head, n: usize) -> u32 {
-        let first = head.free;
+        let first = self.take_one(head);
         let mut last = first;
         for _ in 1..n {
-            last = self.next(last);
+            let at = self.take_one(head);
+            self.set_next(last, at);
+            last = at;
         }
-        head.free = self.next(last);
         head.free_count -= n as u32;
         self.set_next(last, NONE);
         first
+    }
+
+    /// One that was used before, if there is any: it has its memory already.
+    fn take_one(&self, head: &mut Head) -> u32 {
+        if head.free != NONE {
+            let at = head.free;
+            head.free = self.next(at);
+            return at;
+        }
+        let at = head.unused;
+        assert!(at < self.blocks, "the cache is damaged");
+        head.unused = at + 1;
+        at
     }
 
     fn give_back(&self, head: &mut Head, at: u32) {
@@ -529,7 +548,7 @@ mod tests {
             }
             n
         };
-        assert_eq!(walk(head.free), head.free_count);
+        assert_eq!(walk(head.free) + c.blocks - head.unused, head.free_count);
         let (mut at, mut newer, mut entries) = (head.newest, NONE, 0);
         while at != NONE {
             let e = c.entry(at);
@@ -540,7 +559,10 @@ mod tests {
             (newer, at, entries) = (at, e.older, entries + 1);
         }
         assert_eq!(head.oldest, newer);
-        assert!(seen.iter().all(|&s| s), "lost blocks");
+        let (used, unused) = seen.split_at_mut(head.unused as usize);
+        assert!(!unused.contains(&true), "used, but not counted as such");
+        unused.fill(true);
+        assert!(used.iter().all(|&s| s), "lost blocks");
         entries
     }
 
@@ -575,6 +597,45 @@ mod tests {
         }
         let (mut small, free) = (vec![0u64; 100], AtomicBool::new(false));
         assert!(unsafe { Cache::new(small.as_mut_ptr().cast(), 800, Spin(&free)) }.is_none());
+    }
+
+    /// How many blocks at the end nobody has written to.
+    fn untouched(m: &Memory, c: &Cache<Spin<'_>>) -> u32 {
+        let end = c.block(c.blocks - 1) + BLOCK;
+        let bytes = unsafe { core::slice::from_raw_parts(m.0.as_ptr().cast::<u8>(), end) };
+        let blocks = &bytes[c.block(0)..];
+        blocks
+            .rchunks(BLOCK)
+            .take_while(|b| b.iter().all(|&v| v == 0xff))
+            .count() as u32
+    }
+
+    #[test]
+    fn takes_memory_only_for_what_is_in_it() {
+        let m = Memory::new(100 * 4100);
+        let c = m.cache();
+        assert_eq!(untouched(&m, &c), c.blocks);
+        assert_eq!((c.get(&key(1), 1), untouched(&m, &c)), (None, c.blocks));
+        // Three blocks each.
+        for n in 0..4 {
+            c.put(&key(n), Some(&image(n, 9000)), 10, 1);
+            assert_eq!(untouched(&m, &c), c.blocks - 3 * (n + 1));
+        }
+        // What was used before is used again, before any other.
+        for n in 0..4 {
+            assert_eq!(c.get(&key(n), 10), None);
+        }
+        assert_eq!(check(&c), 0);
+        for n in 4..8 {
+            c.put(&key(n), Some(&image(n, 9000)), 0, 10);
+        }
+        assert_eq!((check(&c), untouched(&m, &c)), (4, c.blocks - 12));
+        // From both at once.
+        c.put(&key(8), None, 11, 10);
+        assert_eq!(c.get(&key(8), 11), None);
+        c.put(&key(9), Some(&image(9, 9000)), 0, 11);
+        assert_eq!(c.get(&key(9), 11), Some(Found::Webp(image(9, 9000))));
+        assert_eq!((check(&c), untouched(&m, &c)), (5, c.blocks - 15));
     }
 
     #[test]
